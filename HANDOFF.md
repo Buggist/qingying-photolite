@@ -105,3 +105,24 @@
 - [ ] 可选：接管文件关联（带一键还原）
 - [ ] 可选：GIF 动画、多页 TIFF、EXIF 信息面板
 - [ ] 可选：提权运行时在标题/提示里说明“回收站不可用”
+
+## 界面层（0.2 起，复刻照片查看器外壳）
+
+- `src/ui.h/.cpp`：纯几何计算——菜单条/工具条布局与命中测试（`ComputeLayout` / `HitTestToolbar` / `HitTestMenuBar`）。
+- `render.cpp` 负责绘制：`DrawMenuBar` / `DrawToolBar` / `DrawToolIcon`（图标全部用线段、椭圆、圆角矩形现场画，无位图资源）。
+- `main.cpp` 负责交互：`UpdateLayout` 在 WM_SIZE/WM_DPI/全屏切换时重算；`RunToolButton` 分发按钮动作；
+  `ShowPopupMenu` 用系统 `TrackPopupMenuEx`（原生观感），`TPM_RETURNCMD` 直接拿命令 ID，不需要 WM_COMMAND。
+- 窗口状态：`PhotoLite.ini` 写在 **exe 同目录**（`[window] left/top/width/height/maximized`）。
+
+### 又一个 Direct2D 坑（重要）
+
+**在 `BeginDraw` 期间创建 `ID2D1PathGeometry` 并 `FillGeometry`，会让 `EndDraw` 返回 `D2DERR_WRONG_STATE (0x88990012)`。**
+症状是整帧画不出来、且没有任何报错提示（只在 EndDraw 的返回值里）。
+现在只建一个单位三角形几何体（`EnsureUnitTriangle`，在设备创建阶段完成），但**图标最终改用纯线段绘制**，
+不再有填充三角形——`FillTriangleF` 仍保留但未被使用。
+教训：UI 绘制里凡是"填充多边形"的冲动，先想想能不能用线 + 圆角矩形代替。
+
+### 离屏界面自检
+
+`--uitest` 走的是和窗口完全相同的 `DrawMenuBar` / `DrawToolBar`，只是把 render target 换成 WIC 位图。
+调图标、调间距时用它，几十毫秒一轮，不用开窗口、不用申请桌面授权。失败时会在输出 PNG 旁边写 `.err.txt`（含 HRESULT）。

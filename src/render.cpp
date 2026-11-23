@@ -61,6 +61,19 @@ const D2D1_MATRIX_3X2_F kIdentity = {1.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f};
 
 const wchar_t* kFontFamily = L"Microsoft YaHei UI";
 
+D2D1_COLOR_F Rgba(float r, float g, float b, float a) {
+    D2D1_COLOR_F c;
+    c.r = r;
+    c.g = g;
+    c.b = b;
+    c.a = a;
+    return c;
+}
+
+D2D1_RECT_F Inflate(const D2D1_RECT_F& r, float d) {
+    return D2D1::RectF(r.left - d, r.top - d, r.right + d, r.bottom + d);
+}
+
 }  // namespace
 
 D2D1_MATRIX_3X2_F MakeImageTransform(float bmpW, float bmpH, int rotation, float scale, float tx,
@@ -101,9 +114,13 @@ bool Renderer::Init(HWND hwnd) {
 void Renderer::Shutdown() {
     bitmap_.Reset();
     brush_.Reset();
+    unitTri_.Reset();
     fmtLeft_.Reset();
     fmtRight_.Reset();
     fmtCenter_.Reset();
+    fmtMenu_.Reset();
+    fmtTip_.Reset();
+    fmtHint_.Reset();
     rt_.Reset();
     hwndRt_.Reset();
     srcBase_.Reset();
@@ -152,6 +169,31 @@ void Renderer::RecreateTextFormats() {
         fmtCenter_->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
         fmtCenter_->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
     }
+
+    // 菜单条文字：贴近系统菜单的 12px
+    dwrite_->CreateTextFormat(kFontFamily, nullptr, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_STYLE_NORMAL,
+                              DWRITE_FONT_STRETCH_NORMAL, 12.0f * uiScale_, L"zh-cn", fmtMenu_.Put());
+    if (fmtMenu_) {
+        fmtMenu_->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
+        fmtMenu_->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+        fmtMenu_->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
+    }
+
+    dwrite_->CreateTextFormat(kFontFamily, nullptr, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_STYLE_NORMAL,
+                              DWRITE_FONT_STRETCH_NORMAL, 11.5f * uiScale_, L"zh-cn", fmtTip_.Put());
+    if (fmtTip_) {
+        fmtTip_->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
+        fmtTip_->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+        fmtTip_->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
+    }
+
+    dwrite_->CreateTextFormat(kFontFamily, nullptr, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_STYLE_NORMAL,
+                              DWRITE_FONT_STRETCH_NORMAL, 15.0f * uiScale_, L"zh-cn", fmtHint_.Put());
+    if (fmtHint_) {
+        fmtHint_->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
+        fmtHint_->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+        fmtHint_->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
+    }
 }
 
 bool Renderer::EnsureDevice() {
@@ -178,6 +220,7 @@ bool Renderer::EnsureDevice() {
     rt_->SetDpi(96.0f, 96.0f);
 
     EnsureBrush();
+    EnsureUnitTriangle();
     if (srcDirty_ || !bitmap_) RebuildBitmaps();
     return true;
 }
@@ -190,6 +233,7 @@ bool Renderer::AttachTarget(ID2D1RenderTarget* target) {
     rt_->SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
     rt_->SetDpi(96.0f, 96.0f);
     EnsureBrush();
+    EnsureUnitTriangle();
     if (srcDirty_ || !bitmap_) RebuildBitmaps();
     return true;
 }
@@ -273,8 +317,8 @@ bool Renderer::Begin() {
     return true;
 }
 
-void Renderer::Clear() {
-    if (rt_) rt_->Clear(D2D1::ColorF(0.0f, 0.0f, 0.0f, 1.0f));
+void Renderer::Clear(D2D1_COLOR_F color) {
+    if (rt_) rt_->Clear(color);
 }
 
 void Renderer::DrawImage(float effectiveScale, float tx, float ty, int rotation) {
@@ -330,9 +374,354 @@ void Renderer::DrawOverlay(const Overlay& overlay, float width, float height) {
 
 void Renderer::DrawHint(const std::wstring& text, float width, float height) {
     if (!rt_ || !brush_ || !fmtCenter_) return;
-    brush_->SetColor(D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.55f));
+    brush_->SetColor(D2D1::ColorF(0.55f, 0.55f, 0.55f, 1.0f));
     D2D1_RECT_F r = D2D1::RectF(0.0f, 0.0f, width, height);
     rt_->DrawText(text.c_str(), static_cast<UINT32>(text.size()), fmtCenter_.Get(), r, brush_.Get());
+}
+
+// ---------- 界面绘制 ----------
+
+float Renderer::MeasureText(const wchar_t* text, UiFont font) const {
+    if (!dwrite_ || !text) return 0.0f;
+    IDWriteTextFormat* fmt = nullptr;
+    switch (font) {
+        case UiFont::Menu: fmt = fmtMenu_.Get(); break;
+        case UiFont::Tip: fmt = fmtTip_.Get(); break;
+        case UiFont::Hint: fmt = fmtHint_.Get(); break;
+    }
+    if (!fmt) return 0.0f;
+
+    ComPtr<IDWriteTextLayout> layout;
+    if (FAILED(dwrite_->CreateTextLayout(text, static_cast<UINT32>(wcslen(text)), fmt, 4096.0f, 4096.0f,
+                                         layout.Put())) ||
+        !layout) {
+        return 0.0f;
+    }
+    DWRITE_TEXT_METRICS metrics{};
+    layout->GetMetrics(&metrics);
+    return metrics.widthIncludingTrailingWhitespace;
+}
+
+void Renderer::DrawUiText(const wchar_t* text, UiFont font, const D2D1_RECT_F& rect, D2D1_COLOR_F color,
+                          DWRITE_TEXT_ALIGNMENT align) {
+    if (!rt_ || !brush_ || !text) return;
+    IDWriteTextFormat* fmt = nullptr;
+    switch (font) {
+        case UiFont::Menu: fmt = fmtMenu_.Get(); break;
+        case UiFont::Tip: fmt = fmtTip_.Get(); break;
+        case UiFont::Hint: fmt = fmtHint_.Get(); break;
+    }
+    if (!fmt) return;
+
+    fmt->SetTextAlignment(align);
+    brush_->SetColor(color);
+    rt_->DrawText(text, static_cast<UINT32>(wcslen(text)), fmt, rect, brush_.Get());
+}
+
+void Renderer::FillRectF(const D2D1_RECT_F& rect, D2D1_COLOR_F color) {
+    if (!rt_ || !brush_) return;
+    brush_->SetColor(color);
+    rt_->FillRectangle(rect, brush_.Get());
+}
+
+void Renderer::FillRoundRectF(const D2D1_RECT_F& rect, float radius, D2D1_COLOR_F color) {
+    if (!rt_ || !brush_) return;
+    D2D1_ROUNDED_RECT rr;
+    rr.rect = rect;
+    rr.radiusX = radius;
+    rr.radiusY = radius;
+    brush_->SetColor(color);
+    rt_->FillRoundedRectangle(rr, brush_.Get());
+}
+
+void Renderer::StrokeRoundRectF(const D2D1_RECT_F& rect, float radius, float width, D2D1_COLOR_F color) {
+    if (!rt_ || !brush_) return;
+    D2D1_ROUNDED_RECT rr;
+    rr.rect = rect;
+    rr.radiusX = radius;
+    rr.radiusY = radius;
+    brush_->SetColor(color);
+    rt_->DrawRoundedRectangle(rr, brush_.Get(), width);
+}
+
+void Renderer::FillCircleF(float cx, float cy, float radius, D2D1_COLOR_F color) {
+    if (!rt_ || !brush_) return;
+    brush_->SetColor(color);
+    rt_->FillEllipse(D2D1::Ellipse(D2D1::Point2F(cx, cy), radius, radius), brush_.Get());
+}
+
+void Renderer::StrokeCircleF(float cx, float cy, float radius, float width, D2D1_COLOR_F color) {
+    if (!rt_ || !brush_) return;
+    brush_->SetColor(color);
+    rt_->DrawEllipse(D2D1::Ellipse(D2D1::Point2F(cx, cy), radius, radius), brush_.Get(), width);
+}
+
+void Renderer::DrawLineF(float x1, float y1, float x2, float y2, float width, D2D1_COLOR_F color) {
+    if (!rt_ || !brush_) return;
+    brush_->SetColor(color);
+    rt_->DrawLine(D2D1::Point2F(x1, y1), D2D1::Point2F(x2, y2), brush_.Get(), width);
+}
+
+void Renderer::FillTriangleF(const D2D1_POINT_2F& a, const D2D1_POINT_2F& b, const D2D1_POINT_2F& c,
+                             D2D1_COLOR_F color) {
+    if (!rt_ || !brush_ || !factory_) return;
+    // 注意：不能在 BeginDraw 期间创建几何体（会让 EndDraw 返回 D2DERR_WRONG_STATE）。
+    // 所以预先建好一个单位三角形，绘制时用仿射矩阵映射到目标三点。
+    if (!EnsureUnitTriangle()) return;
+
+    D2D1_MATRIX_3X2_F saved{};
+    rt_->GetTransform(&saved);
+
+    D2D1_MATRIX_3X2_F m{};
+    m.m11 = b.x - a.x;
+    m.m12 = b.y - a.y;
+    m.m21 = c.x - a.x;
+    m.m22 = c.y - a.y;
+    m.dx = a.x;
+    m.dy = a.y;
+    rt_->SetTransform(m);
+
+    brush_->SetColor(color);
+    rt_->FillGeometry(unitTri_.Get(), brush_.Get());
+
+    rt_->SetTransform(saved);
+}
+
+bool Renderer::EnsureUnitTriangle() {
+    if (unitTri_) return true;
+    if (!factory_) return false;
+
+    ComPtr<ID2D1PathGeometry> geo;
+    if (FAILED(factory_->CreatePathGeometry(geo.Put())) || !geo) return false;
+    ComPtr<ID2D1GeometrySink> sink;
+    if (FAILED(geo->Open(sink.Put())) || !sink) return false;
+    sink->BeginFigure(D2D1::Point2F(0.0f, 0.0f), D2D1_FIGURE_BEGIN_FILLED);
+    sink->AddLine(D2D1::Point2F(1.0f, 0.0f));
+    sink->AddLine(D2D1::Point2F(0.0f, 1.0f));
+    sink->EndFigure(D2D1_FIGURE_END_CLOSED);
+    if (FAILED(sink->Close())) return false;
+
+    unitTri_ = std::move(geo);
+    return static_cast<bool>(unitTri_);
+}
+
+void Renderer::DrawToolIcon(int btn, const D2D1_RECT_F& box, D2D1_COLOR_F color) {
+    if (!rt_ || !brush_) return;
+
+    const float bw = box.right - box.left;
+    const float bh = box.bottom - box.top;
+    const float side = (bw < bh ? bw : bh) * (btn == static_cast<int>(ToolBtn::Play) ? 0.56f : 0.70f);
+    const float k = side / 24.0f;
+    const float ox = (box.left + box.right) * 0.5f - 12.0f * k;
+    const float oy = (box.top + box.bottom) * 0.5f - 12.0f * k;
+
+    const auto P = [&](float x, float y) { return D2D1::Point2F(ox + x * k, oy + y * k); };
+    const float stroke = (k > 1.0f) ? 1.8f * k : 1.8f;
+    const auto line = [&](float x1, float y1, float x2, float y2, float w) {
+        DrawLineF(ox + x1 * k, oy + y1 * k, ox + x2 * k, oy + y2 * k, w, color);
+    };
+    const auto tri = [&](float ax, float ay, float bx, float by, float cx, float cy) {
+        FillTriangleF(P(ax, ay), P(bx, by), P(cx, cy), color);
+    };
+    const auto circle = [&](float cx, float cy, float r, bool filled, float w) {
+        if (filled) {
+            FillCircleF(ox + cx * k, oy + cy * k, r * k, color);
+        } else {
+            StrokeCircleF(ox + cx * k, oy + cy * k, r * k, w, color);
+        }
+    };
+    // 圆弧折线（屏幕坐标，角度为度，顺时针为增）
+    const auto arc = [&](float cx, float cy, float r, float degFrom, float degTo, float w) {
+        const int segments = 28;
+        const float a0 = degFrom * 3.14159265f / 180.0f;
+        const float a1 = degTo * 3.14159265f / 180.0f;
+        float px = ox + (cx + r * std::cos(a0)) * k;
+        float py = oy + (cy + r * std::sin(a0)) * k;
+        for (int i = 1; i <= segments; ++i) {
+            const float t = a0 + (a1 - a0) * static_cast<float>(i) / segments;
+            const float nx = ox + (cx + r * std::cos(t)) * k;
+            const float ny = oy + (cy + r * std::sin(t)) * k;
+            DrawLineF(px, py, nx, ny, w, color);
+            px = nx;
+            py = ny;
+        }
+    };
+
+    switch (static_cast<ToolBtn>(btn)) {
+        case ToolBtn::ZoomIn:
+        case ToolBtn::ZoomOut: {
+            circle(10.0f, 10.0f, 6.2f, false, stroke);
+            line(14.4f, 14.4f, 20.0f, 20.0f, stroke + 0.6f);
+            line(7.0f, 10.0f, 13.0f, 10.0f, stroke);
+            if (static_cast<ToolBtn>(btn) == ToolBtn::ZoomIn) line(10.0f, 7.0f, 10.0f, 13.0f, stroke);
+            break;
+        }
+        case ToolBtn::Fit: {
+            // 四角框：通用的“适配/缩放”语义，比一个完整矩形更清晰
+            line(4.2f, 8.6f, 4.2f, 4.2f, stroke);
+            line(4.2f, 4.2f, 8.6f, 4.2f, stroke);
+            line(15.4f, 4.2f, 19.8f, 4.2f, stroke);
+            line(19.8f, 4.2f, 19.8f, 8.6f, stroke);
+            line(4.2f, 15.4f, 4.2f, 19.8f, stroke);
+            line(4.2f, 19.8f, 8.6f, 19.8f, stroke);
+            line(15.4f, 19.8f, 19.8f, 19.8f, stroke);
+            line(19.8f, 19.8f, 19.8f, 15.4f, stroke);
+            break;
+        }
+        case ToolBtn::Prev: {
+            FillRectF(D2D1::RectF(ox + 5.6f * k, oy + 6.2f * k, ox + 7.4f * k, oy + 17.8f * k), color);
+            line(15.6f, 6.4f, 9.4f, 12.0f, stroke + 0.4f);
+            line(9.4f, 12.0f, 15.6f, 17.6f, stroke + 0.4f);
+            break;
+        }
+        case ToolBtn::Next: {
+            FillRectF(D2D1::RectF(ox + 16.6f * k, oy + 6.2f * k, ox + 18.4f * k, oy + 17.8f * k), color);
+            line(8.4f, 6.4f, 14.6f, 12.0f, stroke + 0.4f);
+            line(14.6f, 12.0f, 8.4f, 17.6f, stroke + 0.4f);
+            break;
+        }
+        case ToolBtn::Play: {
+            // 三角形轮廓（不填充），用三段线画
+            line(9.6f, 7.2f, 9.6f, 16.8f, stroke + 0.5f);
+            line(9.6f, 16.8f, 16.6f, 12.0f, stroke + 0.5f);
+            line(16.6f, 12.0f, 9.6f, 7.2f, stroke + 0.5f);
+            break;
+        }
+        case ToolBtn::RotCCW:
+        case ToolBtn::RotCW: {
+            const bool ccw = (static_cast<ToolBtn>(btn) == ToolBtn::RotCCW);
+            const float cx = 12.0f, cy = 12.0f, r = 6.6f;
+            const float from = ccw ? 240.0f : 300.0f;
+            const float to = ccw ? -60.0f : 600.0f;
+            arc(cx, cy, r, from, to, stroke);
+
+            // 箭头：末端两条短线组成的 V
+            const float t = to * 3.14159265f / 180.0f;
+            const float backDeg = to + (ccw ? 24.0f : -24.0f);
+            const float tb = backDeg * 3.14159265f / 180.0f;
+            const float tipX = cx + r * std::cos(t);
+            const float tipY = cy + r * std::sin(t);
+            const float baseX = cx + r * std::cos(tb);
+            const float baseY = cy + r * std::sin(tb);
+            const float nx = std::cos(tb);
+            const float ny = std::sin(tb);
+            line(tipX, tipY, baseX + nx * 2.6f, baseY + ny * 2.6f, stroke);
+            line(tipX, tipY, baseX - nx * 2.6f, baseY - ny * 2.6f, stroke);
+            break;
+        }
+        case ToolBtn::Delete: {
+            line(7.4f, 7.4f, 16.6f, 16.6f, stroke + 0.8f);
+            line(16.6f, 7.4f, 7.4f, 16.6f, stroke + 0.8f);
+            break;
+        }
+        default:
+            break;
+    }
+}
+
+void Renderer::DrawMenuBar(const UiModel& ui, const UiLayout& layout) {
+    if (!rt_ || !brush_ || !layout.hasMenuBar) return;
+
+    const float s = layout.scale;
+    const float bottom = static_cast<float>(layout.menuBar.bottom);
+    const float right = static_cast<float>(layout.menuBar.right);
+
+    FillRectF(D2D1::RectF(0.0f, 0.0f, right, bottom), Rgba(1.0f, 1.0f, 1.0f, 1.0f));
+    DrawLineF(0.0f, bottom - 1.0f, right, bottom - 1.0f, 1.0f, Rgba(0.86f, 0.86f, 0.86f, 1.0f));
+
+    const D2D1_COLOR_F textColor = Rgba(0.12f, 0.12f, 0.12f, 1.0f);
+    const D2D1_COLOR_F hoverBg = Rgba(0.53f, 0.70f, 0.88f, 0.30f);
+    const float padX = 10.0f * s;
+
+    if (ui.hoverMenu == 0) FillRectF(layout.fileItem, hoverBg);
+    if (ui.hoverMenu == 1) FillRectF(layout.openItem, hoverBg);
+
+    DrawUiText(L"文件(F)",
+               UiFont::Menu,
+               D2D1::RectF(layout.fileItem.left + padX, 0.0f, layout.fileItem.right, bottom),
+               textColor, DWRITE_TEXT_ALIGNMENT_LEADING);
+    DrawUiText(L"打开(O)",
+               UiFont::Menu,
+               D2D1::RectF(layout.openItem.left + padX, 0.0f, layout.openItem.right, bottom),
+               textColor, DWRITE_TEXT_ALIGNMENT_LEADING);
+
+    if (ui.hoverMenu == 2) FillRoundRectF(layout.helpBtn, 3.0f * s, hoverBg);
+    DrawUiText(L"?", UiFont::Menu, layout.helpBtn, Rgba(0.30f, 0.30f, 0.30f, 1.0f),
+               DWRITE_TEXT_ALIGNMENT_CENTER);
+}
+
+void Renderer::DrawToolBar(const UiModel& ui, const UiLayout& layout) {
+    if (!rt_ || !brush_) return;
+
+    const float a = ui.toolbarAlpha;
+    if (a <= 0.01f) return;
+
+    const float s = layout.scale;
+    const D2D1_RECT_F& bar = layout.toolbar;
+    const float barH = bar.bottom - bar.top;
+
+    FillRoundRectF(bar, barH * 0.5f, Rgba(0.10f, 0.10f, 0.11f, 0.86f * a));
+
+    for (int i = 0; i < static_cast<int>(ToolBtn::Count); ++i) {
+        bool enabled = true;
+        if (i == static_cast<int>(ToolBtn::Prev)) enabled = ui.canPrev;
+        if (i == static_cast<int>(ToolBtn::Next)) enabled = ui.canNext;
+        if (i == static_cast<int>(ToolBtn::Delete)) enabled = ui.canDelete;
+
+        const D2D1_RECT_F& b = layout.buttons[i];
+
+        if (i != static_cast<int>(ToolBtn::Play)) {
+            if (i == ui.pressedBtn) {
+                FillRoundRectF(Inflate(b, -2.0f * s), 6.0f * s, Rgba(1.0f, 1.0f, 1.0f, 0.26f * a));
+            } else if (i == ui.hoverBtn && enabled) {
+                FillRoundRectF(Inflate(b, -2.0f * s), 6.0f * s, Rgba(1.0f, 1.0f, 1.0f, 0.15f * a));
+            }
+        }
+
+        D2D1_COLOR_F iconColor;
+        if (i == static_cast<int>(ToolBtn::Delete)) {
+            iconColor = enabled ? Rgba(0.94f, 0.36f, 0.34f, a) : Rgba(0.94f, 0.36f, 0.34f, 0.32f * a);
+        } else {
+            iconColor = enabled ? Rgba(0.97f, 0.97f, 0.97f, a) : Rgba(0.97f, 0.97f, 0.97f, 0.30f * a);
+        }
+
+        if (i == static_cast<int>(ToolBtn::Play)) {
+            const float cx = (b.left + b.right) * 0.5f;
+            const float cy = (b.top + b.bottom) * 0.5f;
+            const float r = (b.right - b.left) * 0.5f;
+            const bool active = ui.slideshow;
+            FillCircleF(cx, cy, r, active ? Rgba(0.85f, 0.28f, 0.24f, 0.98f * a)
+                                          : Rgba(0.13f, 0.43f, 0.79f, 0.98f * a));
+            StrokeCircleF(cx, cy, r - 1.2f * s, 1.6f * s, Rgba(1.0f, 1.0f, 1.0f, 0.90f * a));
+            if (i == ui.hoverBtn) {
+                FillCircleF(cx, cy, r, Rgba(1.0f, 1.0f, 1.0f, 0.12f * a));
+            }
+            DrawToolIcon(i, b, Rgba(1.0f, 1.0f, 1.0f, a));
+        } else {
+            DrawToolIcon(i, b, iconColor);
+        }
+    }
+
+    // 悬停提示气泡
+    if (ui.tipBtn >= 0 && ui.tipBtn < static_cast<int>(ToolBtn::Count)) {
+        const wchar_t* label = ToolButtonLabel(ui.tipBtn, ui.fitMode);
+        if (label[0]) {
+            const float tw = MeasureText(label, UiFont::Tip);
+            const float tipH = 24.0f * s;
+            const float tipW = tw + 18.0f * s;
+            const D2D1_RECT_F& b = layout.buttons[ui.tipBtn];
+            const float cx = (b.left + b.right) * 0.5f;
+            float left = cx - tipW * 0.5f;
+            const float top = bar.top - tipH - 8.0f * s;
+            if (left < 4.0f * s) left = 4.0f * s;
+            if (left + tipW > layout.toolbar.right + 200.0f * s) left = layout.toolbar.right + 200.0f * s - tipW;
+
+            const D2D1_RECT_F tipRect = D2D1::RectF(left, top, left + tipW, top + tipH);
+            FillRoundRectF(tipRect, 4.0f * s, Rgba(0.16f, 0.16f, 0.17f, 0.92f * a));
+            DrawUiText(label, UiFont::Tip, tipRect, Rgba(1.0f, 1.0f, 1.0f, 0.95f * a),
+                       DWRITE_TEXT_ALIGNMENT_CENTER);
+        }
+    }
 }
 
 HRESULT Renderer::End() {

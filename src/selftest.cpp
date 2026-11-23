@@ -153,7 +153,7 @@ int RunSelfTest(const std::wstring& inPath, const std::wstring& outPath, int can
     bool drawn = renderer.Begin();
     HRESULT hr = E_FAIL;
     if (drawn) {
-        renderer.Clear();
+        renderer.Clear(D2D1::ColorF(0.0f, 0.0f, 0.0f, 1.0f));
         renderer.DrawImage(drawScale, tx, ty, rotationDeg);
 
         Overlay ov;
@@ -201,6 +201,108 @@ LRESULT CALLBACK BenchProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     return DefWindowProcW(hwnd, msg, wp, lp);
 }
 }  // namespace
+
+// 界面离屏渲染：核对菜单条 / 工具条 / 图标
+int RunUiTest(const std::wstring& imagePath, const std::wstring& outPath, int canvasW, int canvasH,
+              int mode) {
+    if (canvasW <= 0) canvasW = 1100;
+    if (canvasH <= 0) canvasH = 760;
+
+    ComPtr<IWICImagingFactory> wic;
+    if (FAILED(CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER,
+                                IID_IWICImagingFactory, wic.PutVoid())) ||
+        !wic) {
+        return 2;
+    }
+
+    ComPtr<IWICBitmap> canvas;
+    if (FAILED(wic->CreateBitmap(static_cast<UINT>(canvasW), static_cast<UINT>(canvasH),
+                                 GUID_WICPixelFormat32bppPBGRA, WICBitmapCacheOnLoad, canvas.Put())) ||
+        !canvas) {
+        return 3;
+    }
+
+    ComPtr<ID2D1Factory> factory;
+    if (FAILED(D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, IID_ID2D1Factory, nullptr,
+                                 reinterpret_cast<void**>(factory.Put()))) ||
+        !factory) {
+        return 4;
+    }
+
+    D2D1_RENDER_TARGET_PROPERTIES props = D2D1::RenderTargetProperties();
+    props.dpiX = 96.0f;
+    props.dpiY = 96.0f;
+
+    ComPtr<ID2D1RenderTarget> rt;
+    if (FAILED(factory->CreateWicBitmapRenderTarget(canvas.Get(), props, rt.Put())) || !rt) return 5;
+
+    Renderer renderer;
+    if (!renderer.Init(nullptr) || !renderer.AttachTarget(rt.Get())) return 6;
+
+    ImageDoc doc;
+    ComPtr<IWICFormatConverter> pixels;
+    std::wstring err;
+    const bool hasImage = !imagePath.empty() && LoadImage(wic.Get(), imagePath, doc, pixels, err);
+
+    const bool fullscreen = (mode == 1);
+    const float s = 1.0f;
+
+    UiLayout layout = ComputeLayout(canvasW, canvasH, s, fullscreen,
+                                    renderer.MeasureText(L"文件(F)", UiFont::Menu),
+                                    renderer.MeasureText(L"打开(O)", UiFont::Menu));
+
+    if (hasImage) renderer.SetSource(pixels.Get(), nullptr, 0, 0);
+
+    UiModel model;
+    model.fullscreen = fullscreen;
+    model.hasImage = hasImage;
+    model.canPrev = true;
+    model.canNext = true;
+    model.canDelete = true;
+    model.fitMode = true;
+    model.toolbarAlpha = 1.0f;
+    model.hoverBtn = static_cast<int>(ToolBtn::ZoomOut);
+    model.tipBtn = static_cast<int>(ToolBtn::RotCW);
+    model.hoverMenu = 0;
+
+    if (!renderer.Begin()) return 7;
+
+    renderer.Clear(fullscreen ? D2D1::ColorF(0.0f, 0.0f, 0.0f, 1.0f)
+                              : D2D1::ColorF(1.0f, 1.0f, 1.0f, 1.0f));
+
+    if (hasImage) {
+        const float cw = static_cast<float>(layout.canvas.right - layout.canvas.left);
+        const float ch = static_cast<float>(layout.canvas.bottom - layout.canvas.top);
+        const float iw = static_cast<float>(doc.width);
+        const float ih = static_cast<float>(doc.height);
+        float scale = std::min(cw / iw, ch / ih);
+        if (scale > 1.0f) scale = 1.0f;
+        const float tx = layout.canvas.left + (cw - iw * scale) * 0.5f;
+        const float ty = layout.canvas.top + (ch - ih * scale) * 0.5f;
+        renderer.DrawImage(scale, tx, ty, 0);
+    } else {
+        renderer.DrawHint(L"把图片拖到这里\n\n或按 Ctrl+O 打开文件", static_cast<float>(canvasW),
+                          static_cast<float>(canvasH));
+    }
+
+    renderer.DrawMenuBar(model, layout);
+    if (mode != 2) renderer.DrawToolBar(model, layout);
+
+    const HRESULT hr = renderer.End();
+    if (FAILED(hr)) {
+        FILE* f = nullptr;
+        _wfopen_s(&f, (outPath + L".err.txt").c_str(), L"wb");
+        if (f) {
+            fwprintf(f, L"EndDraw hr=0x%08lx\n", static_cast<unsigned long>(hr));
+            fclose(f);
+        }
+        return 8;
+    }
+
+    return SavePng(wic.Get(), canvas.Get(), outPath, static_cast<UINT>(canvasW), static_cast<UINT>(canvasH))
+               ? 0
+               : 9;
+}
 
 // 用隐藏窗口 + 真实 HwndRenderTarget 测首帧耗时（不显示窗口，不占前台）
 int RunBench(const std::wstring& imagePath, const std::wstring& reportPath, int canvasW, int canvasH) {
@@ -288,7 +390,7 @@ int RunBench(const std::wstring& imagePath, const std::wstring& reportPath, int 
     bool ok = renderer.Begin();
     HRESULT hr = E_FAIL;
     if (ok) {
-        renderer.Clear();
+        renderer.Clear(D2D1::ColorF(0.0f, 0.0f, 0.0f, 1.0f));
         renderer.DrawImage(scale, tx, ty, 0);
         hr = renderer.End();
     }

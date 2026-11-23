@@ -22,18 +22,30 @@ const wchar_t* kClassName = L"PhotoLiteMain";
 const UINT_PTR kTimerTick = 1;
 const UINT kTickMs = 70;
 
-const ULONGLONG kOverlayIdleMs = 2200;   // 鼠标静止多久后叠加层开始淡出
+const ULONGLONG kOverlayIdleMs = 2200;   // 鼠标静止多久后工具条开始淡出
 const ULONGLONG kMipIdleMs = 180;        // 缩放停手多久后生成高质量降采样图
 const int kSlideMs = 4000;
+const ULONGLONG kTooltipDelayMs = 550;   // 悬停多久出提示
 
 const float kMinScale = 0.02f;
 const float kMaxScale = 32.0f;
 
 const int kIconId = 101;
 
+// 菜单命令 ID
+enum : UINT {
+    kCmdOpen = 40001,
+    kCmdCopyImage,
+    kCmdExit,
+    kCmdOpenPaint,
+    kCmdOpenWith,
+    kCmdHelp,
+};
+
 struct App {
     HINSTANCE inst = nullptr;
     HWND hwnd = nullptr;
+    UINT dpi = 96;
 
     ComPtr<IWICImagingFactory> wic;
     Renderer renderer;
@@ -63,10 +75,16 @@ struct App {
     float dragStartTx = 0.0f;
     float dragStartTy = 0.0f;
 
+    // 界面状态
+    UiLayout layout;
+    UiModel ui;
     ULONGLONG lastInput = 0;
+    ULONGLONG lastMouseMove = 0;
+    ULONGLONG hoverSince = 0;
     ULONGLONG lastViewChange = 0;
-    float overlayAlpha = 1.0f;
     bool trackingLeave = false;
+    bool menuOpen = false;
+    bool titleDirty = false;
 };
 
 App g;
@@ -123,49 +141,74 @@ void Repaint() {
     if (g.hwnd) InvalidateRect(g.hwnd, nullptr, FALSE);
 }
 
-float ClientW() {
-    RECT rc;
+RECT ClientRect() {
+    RECT rc{};
     GetClientRect(g.hwnd, &rc);
-    return static_cast<float>(rc.right - rc.left);
+    return rc;
 }
-float ClientH() {
-    RECT rc;
-    GetClientRect(g.hwnd, &rc);
-    return static_cast<float>(rc.bottom - rc.top);
+
+// 图片可绘制区域（窗口态要扣掉顶部菜单条）
+RECT CanvasRect() { return g.layout.canvas; }
+
+float ClientW() { const RECT rc = ClientRect(); return static_cast<float>(rc.right - rc.left); }
+float ClientH() { const RECT rc = ClientRect(); return static_cast<float>(rc.bottom - rc.top); }
+
+float CanvasW() { const RECT c = CanvasRect(); return static_cast<float>(c.right - c.left); }
+float CanvasH() { const RECT c = CanvasRect(); return static_cast<float>(c.bottom - c.top); }
+float CanvasLeft() { return static_cast<float>(CanvasRect().left); }
+float CanvasTop() { return static_cast<float>(CanvasRect().top); }
+
+void UpdateLayout() {
+    const RECT rc = ClientRect();
+    const float s = (g.dpi > 0) ? static_cast<float>(g.dpi) / 96.0f : 1.0f;
+    const float wFile = g.renderer.MeasureText(L"文件(F)", UiFont::Menu);
+    const float wOpen = g.renderer.MeasureText(L"打开(O)", UiFont::Menu);
+    g.layout = ComputeLayout(rc.right - rc.left, rc.bottom - rc.top, s, g.fullscreen, wFile, wOpen);
+}
+
+void RefreshUiModel() {
+    g.ui.fullscreen = g.fullscreen;
+    g.ui.slideshow = g.slideshow;
+    g.ui.hasImage = HasImage();
+    g.ui.canPrev = g.index > 0;
+    g.ui.canNext = g.index >= 0 && g.index + 1 < static_cast<int>(g.files.size());
+    g.ui.canDelete = HasImage();
+    g.ui.fitMode = g.view.fitMode;
 }
 
 void UpdateTitle() {
     std::wstring title = PL_APP_NAME;
     if (HasImage() && !g.doc.path.empty()) {
-        title += L" — ";
-        title += FileNameOf(g.doc.path);
+        title = FileNameOf(g.doc.path);
         title += L"  (";
-        title += std::to_wstring(g.index + 1);
-        title += L"/";
-        title += std::to_wstring(g.files.size());
-        title += L")";
+        title += std::to_wstring(static_cast<int>(std::lround(g.view.scale * 100.0f)));
+        title += L"%)";
+        title += L" - ";
+        title += PL_APP_NAME;
     }
     SetWindowTextW(g.hwnd, title.c_str());
 }
 
 void ClampView() {
     if (!HasImage()) return;
-    const float cw = ClientW();
-    const float ch = ClientH();
+    const float cw = CanvasW();
+    const float ch = CanvasH();
+    const float left = CanvasLeft();
+    const float top = CanvasTop();
     const float iw = EffectiveW() * g.view.scale;
     const float ih = EffectiveH() * g.view.scale;
 
     if (iw <= cw) {
-        g.view.tx = (cw - iw) * 0.5f;
+        g.view.tx = left + (cw - iw) * 0.5f;
     } else {
-        if (g.view.tx > 0.0f) g.view.tx = 0.0f;
-        if (g.view.tx < cw - iw) g.view.tx = cw - iw;
+        if (g.view.tx > left) g.view.tx = left;
+        if (g.view.tx < left + cw - iw) g.view.tx = left + cw - iw;
     }
     if (ih <= ch) {
-        g.view.ty = (ch - ih) * 0.5f;
+        g.view.ty = top + (ch - ih) * 0.5f;
     } else {
-        if (g.view.ty > 0.0f) g.view.ty = 0.0f;
-        if (g.view.ty < ch - ih) g.view.ty = ch - ih;
+        if (g.view.ty > top) g.view.ty = top;
+        if (g.view.ty < top + ch - ih) g.view.ty = top + ch - ih;
     }
 }
 
@@ -184,14 +227,15 @@ void MarkViewChanged() {
     const ULONGLONG now = NowMs();
     g.lastViewChange = now;
     g.lastInput = now;
+    g.titleDirty = true;
     UpdateWantMip();
     Repaint();
 }
 
 void LayoutFit() {
     if (!HasImage()) return;
-    const float cw = ClientW();
-    const float ch = ClientH();
+    const float cw = CanvasW();
+    const float ch = CanvasH();
     const float iw = EffectiveW();
     const float ih = EffectiveH();
     if (cw <= 0.0f || ch <= 0.0f || iw <= 0.0f || ih <= 0.0f) return;
@@ -199,8 +243,8 @@ void LayoutFit() {
     float s = std::min(cw / iw, ch / ih);
     if (s > 1.0f) s = 1.0f;   // 小图不放大，和原版一致
     g.view.scale = s;
-    g.view.tx = (cw - iw * s) * 0.5f;
-    g.view.ty = (ch - ih * s) * 0.5f;
+    g.view.tx = CanvasLeft() + (cw - iw * s) * 0.5f;
+    g.view.ty = CanvasTop() + (ch - ih * s) * 0.5f;
     g.view.fitMode = true;
     MarkViewChanged();
 }
@@ -224,13 +268,15 @@ void ZoomAt(float mx, float my, float factor) {
     MarkViewChanged();
 }
 
-void ZoomCenter(float factor) { ZoomAt(ClientW() * 0.5f, ClientH() * 0.5f, factor); }
+void ZoomCenter(float factor) {
+    ZoomAt(CanvasLeft() + CanvasW() * 0.5f, CanvasTop() + CanvasH() * 0.5f, factor);
+}
 
 void SetZoomAbsolute(float scale) {
     if (!HasImage()) return;
     if (scale <= 0.0f) return;
-    const float cx = ClientW() * 0.5f;
-    const float cy = ClientH() * 0.5f;
+    const float cx = CanvasLeft() + CanvasW() * 0.5f;
+    const float cy = CanvasTop() + CanvasH() * 0.5f;
     const float oldS = g.view.scale;
     const float ix = (cx - g.view.tx) / oldS;
     const float iy = (cy - g.view.ty) / oldS;
@@ -404,12 +450,14 @@ void ToggleFullscreen() {
     RECT rc;
     GetClientRect(g.hwnd, &rc);
     g.renderer.Resize(static_cast<UINT>(rc.right), static_cast<UINT>(rc.bottom));
+    UpdateLayout();
     if (g.view.fitMode) {
         LayoutFit();
     } else {
         ClampView();
         MarkViewChanged();
     }
+    Repaint();
 }
 
 // ---------- 删除 / 重命名 ----------
@@ -651,43 +699,44 @@ void RenameCurrent() {
 
 // ---------- 绘制 ----------
 
-float OverlayTarget() {
-    if (!HasImage()) return 1.0f;
-    if (g.slideshow) return 0.0f;
+float ToolbarTarget() {
+    // 幻灯片/全屏时只在鼠标活动时露出工具条；窗口态也一样自动淡出
+    if (g.menuOpen) return 1.0f;
     if (g.dragging) return 1.0f;
-    if (NowMs() - g.lastInput < kOverlayIdleMs) return 1.0f;
-    return 0.0f;
+    if (g.ui.hoverBtn >= 0) return 1.0f;
+    const ULONGLONG idle = NowMs() - g.lastMouseMove;
+    return (idle < kOverlayIdleMs) ? 1.0f : 0.0f;
 }
 
 void OnPaint() {
     PAINTSTRUCT ps;
     BeginPaint(g.hwnd, &ps);
 
-    const float cw = ClientW();
-    const float ch = ClientH();
+    RefreshUiModel();
+    g.ui.toolbarAlpha = g.ui.toolbarAlpha;  // 由定时器驱动
 
     if (!g.renderer.Begin()) {
         EndPaint(g.hwnd, &ps);
         return;
     }
 
-    g.renderer.Clear();
+    const bool dark = g.fullscreen || g.slideshow;
+    g.renderer.Clear(dark ? D2D1::ColorF(0.0f, 0.0f, 0.0f, 1.0f)
+                          : D2D1::ColorF(1.0f, 1.0f, 1.0f, 1.0f));
 
     if (g.renderer.HasBitmap() && HasImage()) {
         float eff = g.view.scale;
         const UINT bw = g.renderer.BitmapWidth();
         if (bw > 0) eff = g.view.scale * static_cast<float>(g.doc.width) / static_cast<float>(bw);
         g.renderer.DrawImage(eff, g.view.tx, g.view.ty, g.rotation);
-
-        Overlay ov;
-        ov.title = FileNameOf(g.doc.path);
-        ov.counter = std::to_wstring(g.index + 1) + L" / " + std::to_wstring(g.files.size());
-        ov.zoom = std::to_wstring(static_cast<int>(std::lround(g.view.scale * 100.0f))) + L"%";
-        ov.alpha = g.overlayAlpha;
-        g.renderer.DrawOverlay(ov, cw, ch);
     } else {
-        g.renderer.DrawHint(L"把图片拖到这里\n\n或按 Ctrl+O 打开文件", cw, ch);
+        const RECT c = CanvasRect();
+        g.renderer.DrawHint(L"把图片拖到这里\n\n或按 Ctrl+O 打开文件", static_cast<float>(c.right),
+                            static_cast<float>(c.bottom));
     }
+
+    if (!g.fullscreen) g.renderer.DrawMenuBar(g.ui, g.layout);
+    g.renderer.DrawToolBar(g.ui, g.layout);
 
     const HRESULT hr = g.renderer.End();
     EndPaint(g.hwnd, &ps);
@@ -761,6 +810,259 @@ HDROP BuildDropHandle(const std::vector<std::wstring>& files) {
     return reinterpret_cast<HDROP>(mem);
 }
 
+// ---------- 菜单命令 ----------
+
+bool CopyImageToClipboard() {
+    if (!HasImage() || !g.doc.width || !g.doc.height) return false;
+
+    ComPtr<IWICFormatConverter> straight;
+    if (FAILED(g.wic->CreateFormatConverter(straight.Put())) || !straight) return false;
+    if (FAILED(straight->Initialize(g.full.Get(), GUID_WICPixelFormat32bppBGRA, WICBitmapDitherTypeNone,
+                                    nullptr, 0.0, WICBitmapPaletteTypeCustom))) {
+        return false;
+    }
+
+    const UINT w = g.doc.width;
+    const UINT h = g.doc.height;
+    const UINT stride = w * 4;
+    const UINT imageBytes = stride * h;
+
+    std::vector<BYTE> pixels(imageBytes);
+    if (FAILED(straight->CopyPixels(nullptr, stride, imageBytes, pixels.data()))) return false;
+
+    const UINT headerBytes = sizeof(BITMAPINFOHEADER);
+    HGLOBAL mem = GlobalAlloc(GMEM_MOVEABLE, headerBytes + imageBytes);
+    if (!mem) return false;
+
+    BITMAPINFOHEADER* bih = static_cast<BITMAPINFOHEADER*>(GlobalLock(mem));
+    if (!bih) {
+        GlobalFree(mem);
+        return false;
+    }
+    ZeroMemory(bih, headerBytes);
+    bih->biSize = headerBytes;
+    bih->biWidth = static_cast<LONG>(w);
+    bih->biHeight = static_cast<LONG>(h);   // 正数 = 自下而上，CF_DIB 惯例
+    bih->biPlanes = 1;
+    bih->biBitCount = 32;
+    bih->biCompression = BI_RGB;
+    bih->biSizeImage = imageBytes;
+
+    BYTE* dst = reinterpret_cast<BYTE*>(bih) + headerBytes;
+    for (UINT row = 0; row < h; ++row) {
+        memcpy(dst + static_cast<size_t>(row) * stride,
+               pixels.data() + static_cast<size_t>(h - 1 - row) * stride, stride);
+    }
+    GlobalUnlock(mem);
+
+    if (!OpenClipboard(g.hwnd)) {
+        GlobalFree(mem);
+        return false;
+    }
+    EmptyClipboard();
+    if (!SetClipboardData(CF_DIB, mem)) {
+        CloseClipboard();
+        GlobalFree(mem);
+        return false;
+    }
+    CloseClipboard();
+    return true;
+}
+
+void OpenCurrentWith(const wchar_t* app, bool useOpenWithDialog) {
+    if (!HasImage()) return;
+
+    if (useOpenWithDialog) {
+        // “打开方式”对话框走 shell 的 openas 动词
+        SHELLEXECUTEINFOW sei{};
+        sei.cbSize = sizeof(sei);
+        sei.fMask = SEE_MASK_INVOKEIDLIST | SEE_MASK_FLAG_NO_UI;
+        sei.hwnd = g.hwnd;
+        sei.lpVerb = L"openas";
+        sei.lpFile = g.doc.path.c_str();
+        sei.nShow = SW_SHOWNORMAL;
+        if (ShellExecuteExW(&sei)) return;
+    } else if (app) {
+        std::wstring quoted = L"\"" + g.doc.path + L"\"";
+        HINSTANCE rc = ShellExecuteW(g.hwnd, L"open", app, quoted.c_str(), nullptr, SW_SHOWNORMAL);
+        if (reinterpret_cast<INT_PTR>(rc) > 32) return;
+    }
+
+    MessageBoxW(g.hwnd, L"没能启动目标程序。", PL_APP_NAME, MB_ICONWARNING | MB_OK);
+}
+
+void ShowHelpDialog() {
+    MessageBoxW(g.hwnd,
+                L"轻影 PhotoLite —— 轻量看图\n\n"
+                L"滚轮：以光标为中心缩放\n"
+                L"左键拖动：平移\n"
+                L"双击：在「适应窗口」和「实际大小」之间切换\n"
+                L"R / Shift+R：顺时针 / 逆时针旋转\n"
+                L"← →：上一张 / 下一张\n"
+                L"F11：全屏　F5：幻灯片　F2：重命名　Delete：删除\n"
+                L"Ctrl+O：打开文件　Ctrl+C：复制图片\n\n"
+                L"把图片或文件夹直接拖进窗口也可以打开。",
+                L"轻影 帮助", MB_ICONINFORMATION | MB_OK);
+}
+
+UINT ShowPopupMenu(int which) {
+    HMENU menu = CreatePopupMenu();
+    if (!menu) return 0;
+
+    if (which == 0) {
+        AppendMenuW(menu, MF_STRING, kCmdOpen, L"打开(O)...\tCtrl+O");
+        AppendMenuW(menu, MF_STRING | (HasImage() ? MF_ENABLED : MF_GRAYED), kCmdCopyImage,
+                    L"复制图片(C)\tCtrl+C");
+        AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+        AppendMenuW(menu, MF_STRING, kCmdExit, L"退出(X)");
+    } else if (which == 1) {
+        AppendMenuW(menu, MF_STRING | (HasImage() ? MF_ENABLED : MF_GRAYED), kCmdOpenPaint,
+                    L"用画图编辑");
+        AppendMenuW(menu, MF_STRING | (HasImage() ? MF_ENABLED : MF_GRAYED), kCmdOpenWith,
+                    L"打开方式...");
+    } else {
+        AppendMenuW(menu, MF_STRING, kCmdHelp, L"帮助(H)");
+    }
+
+    POINT pt{};
+    if (which == 0) {
+        pt.x = static_cast<LONG>(g.layout.fileItem.left);
+        pt.y = g.layout.menuBar.bottom;
+    } else if (which == 1) {
+        pt.x = static_cast<LONG>(g.layout.openItem.left);
+        pt.y = g.layout.menuBar.bottom;
+    } else {
+        pt.x = static_cast<LONG>(g.layout.helpBtn.left);
+        pt.y = g.layout.menuBar.bottom;
+    }
+    ClientToScreen(g.hwnd, &pt);
+
+    g.menuOpen = true;
+    const UINT cmd = TrackPopupMenuEx(menu, TPM_RETURNCMD | TPM_LEFTALIGN | TPM_TOPALIGN | TPM_RIGHTBUTTON,
+                                      pt.x, pt.y, g.hwnd, nullptr);
+    g.menuOpen = false;
+    DestroyMenu(menu);
+    Repaint();
+    return cmd;
+}
+
+void HandleMenuCommand(UINT cmd) {
+    switch (cmd) {
+        case kCmdOpen: ShowOpenDialog(); break;
+        case kCmdCopyImage:
+            if (!CopyImageToClipboard()) {
+                MessageBoxW(g.hwnd, L"复制失败。", PL_APP_NAME, MB_ICONWARNING | MB_OK);
+            }
+            break;
+        case kCmdExit: PostMessageW(g.hwnd, WM_CLOSE, 0, 0); break;
+        case kCmdOpenPaint: OpenCurrentWith(L"mspaint.exe", false); break;
+        case kCmdOpenWith: OpenCurrentWith(nullptr, true); break;
+        case kCmdHelp: ShowHelpDialog(); break;
+        default: break;
+    }
+}
+
+// 工具条按钮动作
+void RunToolButton(int btn) {
+    switch (static_cast<ToolBtn>(btn)) {
+        case ToolBtn::ZoomIn: ZoomCenter(1.18f); break;
+        case ToolBtn::ZoomOut: ZoomCenter(1.0f / 1.18f); break;
+        case ToolBtn::Fit:
+            if (g.view.fitMode) {
+                SetZoomAbsolute(1.0f);
+            } else {
+                LayoutFit();
+            }
+            break;
+        case ToolBtn::Prev: StepImage(-1, false); break;
+        case ToolBtn::Next: StepImage(1, false); break;
+        case ToolBtn::Play:
+            if (HasImage()) {
+                g.slideshow = !g.slideshow;
+                g.slideStart = NowMs();
+                Repaint();
+            }
+            break;
+        case ToolBtn::RotCCW:
+        case ToolBtn::RotCW:
+            if (HasImage()) {
+                g.rotation = (g.rotation + (btn == static_cast<int>(ToolBtn::RotCW) ? 90 : 270)) % 360;
+                if (g.view.fitMode) {
+                    LayoutFit();
+                } else {
+                    ClampView();
+                    MarkViewChanged();
+                }
+            }
+            break;
+        case ToolBtn::Delete: DeleteCurrent(); break;
+        default: break;
+    }
+}
+
+// ---------- 窗口状态记忆（exe 同目录 ini，保持绿色版） ----------
+
+std::wstring ConfigPath() {
+    wchar_t exePath[MAX_PATH] = {};
+    GetModuleFileNameW(nullptr, exePath, MAX_PATH);
+    std::wstring path = exePath;
+    const size_t slash = path.find_last_of(L'\\');
+    if (slash != std::wstring::npos) path.resize(slash + 1);
+    path += L"PhotoLite.ini";
+    return path;
+}
+
+int ReadIniInt(const wchar_t* key, int fallback) {
+    wchar_t buf[64] = {};
+    const std::wstring ini = ConfigPath();
+    GetPrivateProfileStringW(L"window", key, L"", buf, 64, ini.c_str());
+    if (buf[0] == 0) return fallback;
+    return _wtoi(buf);
+}
+
+void SaveWindowState() {
+    if (!g.hwnd) return;
+    WINDOWPLACEMENT wp{};
+    wp.length = sizeof(wp);
+    if (!GetWindowPlacement(g.hwnd, &wp)) return;
+
+    const RECT r = wp.rcNormalPosition;
+    const std::wstring ini = ConfigPath();
+    auto put = [&](const wchar_t* key, int value) {
+        WritePrivateProfileStringW(L"window", key, std::to_wstring(value).c_str(), ini.c_str());
+    };
+    put(L"left", r.left);
+    put(L"top", r.top);
+    put(L"width", r.right - r.left);
+    put(L"height", r.bottom - r.top);
+    put(L"maximized", (wp.showCmd == SW_SHOWMAXIMIZED) ? 1 : 0);
+}
+
+void LoadWindowState(int& x, int& y, int& w, int& h, bool& maximized) {
+    w = ReadIniInt(L"width", 1000);
+    h = ReadIniInt(L"height", 700);
+    x = ReadIniInt(L"left", CW_USEDEFAULT);
+    y = ReadIniInt(L"top", CW_USEDEFAULT);
+    maximized = ReadIniInt(L"maximized", 0) != 0;
+
+    if (w < 360) w = 360;
+    if (h < 260) h = 260;
+
+    // 校验窗口是否还在可见区域内（显示器可能变过）
+    if (x != CW_USEDEFAULT && y != CW_USEDEFAULT) {
+        const int vx = GetSystemMetrics(SM_XVIRTUALSCREEN);
+        const int vy = GetSystemMetrics(SM_YVIRTUALSCREEN);
+        const int vw = GetSystemMetrics(SM_CXVIRTUALSCREEN);
+        const int vh = GetSystemMetrics(SM_CYVIRTUALSCREEN);
+        const bool visible = (x + 80 > vx) && (x < vx + vw - 40) && (y >= vy - 10) &&
+                             (y < vy + vh - 40);
+        if (!visible) {
+            x = CW_USEDEFAULT;
+            y = CW_USEDEFAULT;
+        }
+    }
+}
+
 // ---------- 窗口过程 ----------
 
 LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
@@ -772,12 +1074,14 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             ChangeWindowMessageFilterEx(hwnd, WM_DROPFILES, MSGFLT_ALLOW, nullptr);
             ChangeWindowMessageFilterEx(hwnd, WM_COPYDATA, MSGFLT_ALLOW, nullptr);
             ChangeWindowMessageFilterEx(hwnd, 0x0049 /*WM_COPYGLOBALDATA*/, MSGFLT_ALLOW, nullptr);
+            g.dpi = GetDpiForWindow(hwnd);
             return 0;
 
         case WM_SIZE: {
             const UINT w = LOWORD(lp);
             const UINT h = HIWORD(lp);
             g.renderer.Resize(w, h);
+            UpdateLayout();
             if (HasImage()) {
                 if (g.view.fitMode) {
                     LayoutFit();
@@ -786,18 +1090,20 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                     MarkViewChanged();
                 }
             }
+            Repaint();
             return 0;
         }
 
         case WM_DPICHANGED: {
-            const UINT dpi = HIWORD(wp);
-            g.renderer.SetUiScale(static_cast<float>(dpi) / 96.0f);
+            g.dpi = HIWORD(wp);
+            g.renderer.SetUiScale(static_cast<float>(g.dpi) / 96.0f);
             const RECT* suggested = reinterpret_cast<const RECT*>(lp);
             if (suggested) {
                 SetWindowPos(hwnd, nullptr, suggested->left, suggested->top,
                              suggested->right - suggested->left, suggested->bottom - suggested->top,
                              SWP_NOZORDER | SWP_NOACTIVATE);
             }
+            UpdateLayout();
             if (g.view.fitMode) LayoutFit();
             Repaint();
             return 0;
@@ -823,15 +1129,33 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                     ApplyMipIfDue();
                 }
 
-                const float target = OverlayTarget();
-                if (std::fabs(target - g.overlayAlpha) > 0.02f) {
-                    g.overlayAlpha += (target > g.overlayAlpha) ? 0.16f : -0.16f;
-                    if (g.overlayAlpha < 0.0f) g.overlayAlpha = 0.0f;
-                    if (g.overlayAlpha > 1.0f) g.overlayAlpha = 1.0f;
+                // 工具条淡入淡出
+                const float target = ToolbarTarget();
+                if (std::fabs(target - g.ui.toolbarAlpha) > 0.02f) {
+                    g.ui.toolbarAlpha += (target > g.ui.toolbarAlpha) ? 0.18f : -0.18f;
+                    if (g.ui.toolbarAlpha < 0.0f) g.ui.toolbarAlpha = 0.0f;
+                    if (g.ui.toolbarAlpha > 1.0f) g.ui.toolbarAlpha = 1.0f;
                     Repaint();
-                } else if (g.overlayAlpha != target) {
-                    g.overlayAlpha = target;
+                } else if (g.ui.toolbarAlpha != target) {
+                    g.ui.toolbarAlpha = target;
                     Repaint();
+                }
+
+                // 悬停提示延迟出现
+                int tip = -1;
+                if (g.ui.hoverBtn >= 0 && g.ui.toolbarAlpha > 0.5f &&
+                    now - g.hoverSince >= kTooltipDelayMs) {
+                    tip = g.ui.hoverBtn;
+                }
+                if (tip != g.ui.tipBtn) {
+                    g.ui.tipBtn = tip;
+                    Repaint();
+                }
+
+                // 缩放停手后再更新标题里的百分比，避免拖动时狂刷标题
+                if (g.titleDirty && now - g.lastViewChange >= 150) {
+                    g.titleDirty = false;
+                    UpdateTitle();
                 }
             }
             return 0;
@@ -848,12 +1172,37 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         }
 
         case WM_LBUTTONDOWN: {
-            if (!HasImage()) return 0;
+            const int mx = GET_X_LPARAM(lp);
+            const int my = GET_Y_LPARAM(lp);
             SetFocus(hwnd);
+
+            // 菜单条优先
+            const int menuHit = HitTestMenuBar(g.layout, mx, my);
+            if (menuHit >= 0) {
+                HandleMenuCommand(ShowPopupMenu(menuHit));
+                return 0;
+            }
+
+            // 工具条
+            const int btn = HitTestToolbar(g.layout, mx, my);
+            if (btn >= 0 && g.ui.toolbarAlpha > 0.5f) {
+                bool enabled = true;
+                if (static_cast<ToolBtn>(btn) == ToolBtn::Prev) enabled = g.ui.canPrev;
+                if (static_cast<ToolBtn>(btn) == ToolBtn::Next) enabled = g.ui.canNext;
+                if (static_cast<ToolBtn>(btn) == ToolBtn::Delete) enabled = g.ui.canDelete;
+                if (enabled) {
+                    g.ui.pressedBtn = btn;
+                    SetCapture(hwnd);
+                    Repaint();
+                }
+                return 0;
+            }
+
+            if (!HasImage()) return 0;
             SetCapture(hwnd);
             g.dragging = true;
-            g.dragStartX = GET_X_LPARAM(lp);
-            g.dragStartY = GET_Y_LPARAM(lp);
+            g.dragStartX = mx;
+            g.dragStartY = my;
             g.dragStartTx = g.view.tx;
             g.dragStartTy = g.view.ty;
             g.lastInput = NowMs();
@@ -861,7 +1210,17 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             return 0;
         }
 
-        case WM_LBUTTONUP:
+        case WM_LBUTTONUP: {
+            if (g.ui.pressedBtn >= 0) {
+                const int btn = g.ui.pressedBtn;
+                g.ui.pressedBtn = -1;
+                ReleaseCapture();
+                const int mx = GET_X_LPARAM(lp);
+                const int my = GET_Y_LPARAM(lp);
+                if (HitTestToolbar(g.layout, mx, my) == btn) RunToolButton(btn);
+                Repaint();
+                return 0;
+            }
             if (g.dragging) {
                 g.dragging = false;
                 ReleaseCapture();
@@ -869,9 +1228,12 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 Repaint();
             }
             return 0;
+        }
 
         case WM_MOUSEMOVE: {
-            g.lastInput = NowMs();
+            const ULONGLONG now = NowMs();
+            g.lastInput = now;
+            g.lastMouseMove = now;
             if (!g.trackingLeave) {
                 TRACKMOUSEEVENT tme{};
                 tme.cbSize = sizeof(tme);
@@ -880,28 +1242,54 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 TrackMouseEvent(&tme);
                 g.trackingLeave = true;
             }
+
+            const int mx = GET_X_LPARAM(lp);
+            const int my = GET_Y_LPARAM(lp);
+
             if (g.dragging) {
-                const int dx = GET_X_LPARAM(lp) - g.dragStartX;
-                const int dy = GET_Y_LPARAM(lp) - g.dragStartY;
+                const int dx = mx - g.dragStartX;
+                const int dy = my - g.dragStartY;
                 g.view.tx = g.dragStartTx + static_cast<float>(dx);
                 g.view.ty = g.dragStartTy + static_cast<float>(dy);
                 g.view.fitMode = false;
                 ClampView();
                 MarkViewChanged();
-            } else if (g.overlayAlpha < 1.0f) {
-                Repaint();
+                return 0;
             }
+
+            const int menuHit = HitTestMenuBar(g.layout, mx, my);
+            int btnHit = -1;
+            if (menuHit < 0 && g.ui.toolbarAlpha > 0.3f) {
+                btnHit = HitTestToolbar(g.layout, mx, my);
+            }
+
+            bool changed = false;
+            if (menuHit != g.ui.hoverMenu) {
+                g.ui.hoverMenu = menuHit;
+                changed = true;
+            }
+            if (btnHit != g.ui.hoverBtn) {
+                g.ui.hoverBtn = btnHit;
+                g.hoverSince = now;
+                g.ui.tipBtn = -1;
+                changed = true;
+            }
+            if (changed || g.ui.toolbarAlpha < 1.0f) Repaint();
             return 0;
         }
 
         case WM_MOUSELEAVE:
             g.trackingLeave = false;
-            if (!g.dragging) g.lastInput = NowMs() - kOverlayIdleMs - 400;
+            g.ui.hoverBtn = -1;
+            g.ui.hoverMenu = -1;
+            g.ui.tipBtn = -1;
+            if (!g.dragging) g.lastMouseMove = NowMs() - kOverlayIdleMs - 400;
             Repaint();
             return 0;
 
         case WM_LBUTTONDBLCLK: {
             if (!HasImage()) return 0;
+            if (g.ui.pressedBtn >= 0) return 0;
             // 第一次点击已经进入拖拽状态，这里要收尾，否则双击后鼠标一直被捕获
             if (g.dragging) {
                 g.dragging = false;
@@ -917,7 +1305,17 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
 
         case WM_SETCURSOR:
             if (LOWORD(lp) == HTCLIENT) {
-                SetCursor(LoadCursorW(nullptr, g.dragging ? IDC_SIZEALL : IDC_ARROW));
+                POINT pt;
+                GetCursorPos(&pt);
+                ScreenToClient(hwnd, &pt);
+                const bool overChrome = HitTestMenuBar(g.layout, pt.x, pt.y) >= 0 ||
+                                        (g.ui.toolbarAlpha > 0.3f &&
+                                         HitTestToolbar(g.layout, pt.x, pt.y) >= 0);
+                if (overChrome) {
+                    SetCursor(LoadCursorW(nullptr, IDC_ARROW));
+                } else {
+                    SetCursor(LoadCursorW(nullptr, g.dragging ? IDC_SIZEALL : IDC_ARROW));
+                }
                 return TRUE;
             }
             break;
@@ -1030,6 +1428,18 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                     }
                     return 0;
 
+                case VK_F1:
+                    ShowHelpDialog();
+                    return 0;
+
+                case 'C':
+                    if (ctrl) {
+                        if (!CopyImageToClipboard()) {
+                            MessageBoxW(g.hwnd, L"复制失败。", PL_APP_NAME, MB_ICONWARNING | MB_OK);
+                        }
+                    }
+                    return 0;
+
                 case VK_F11:
                     ToggleFullscreen();
                     return 0;
@@ -1052,6 +1462,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         }
 
         case WM_CLOSE:
+            SaveWindowState();
             DestroyWindow(hwnd);
             return 0;
 
@@ -1116,6 +1527,23 @@ int WINAPI WinMain(HINSTANCE inst, HINSTANCE, LPSTR, int) {
         return rc;
     }
 
+    // 界面离屏渲染：--uitest <图片|空> <输出.png> [宽] [高] [0窗口态|1全屏态]
+    if (argc >= 4 && _wcsicmp(argv[1], L"--uitest") == 0) {
+        int cw = 1100;
+        int ch = 760;
+        int mode = 0;
+        if (argc >= 6) {
+            cw = _wtoi(argv[4]);
+            ch = _wtoi(argv[5]);
+        }
+        if (argc >= 7) mode = _wtoi(argv[6]);
+        const int rc = RunUiTest(argv[2], argv[3], cw, ch, mode);
+        LocalFree(argv);
+        g.wic.Reset();
+        CoUninitialize();
+        return rc;
+    }
+
     WNDCLASSEXW wc{};
     wc.cbSize = sizeof(wc);
     wc.style = CS_HREDRAW | CS_VREDRAW | CS_DBLCLKS;
@@ -1132,14 +1560,21 @@ int WINAPI WinMain(HINSTANCE inst, HINSTANCE, LPSTR, int) {
 
     if (!RegisterClassExW(&wc)) return 1;
 
-    int winW = 1100;
-    int winH = 760;
-    RECT work{};
-    SystemParametersInfoW(SPI_GETWORKAREA, 0, &work, 0);
-    if (work.right - work.left < winW) winW = work.right - work.left;
-    if (work.bottom - work.top < winH) winH = work.bottom - work.top;
-    const int x = work.left + ((work.right - work.left) - winW) / 2;
-    const int y = work.top + ((work.bottom - work.top) - winH) / 2;
+    int winW = 1000;
+    int winH = 700;
+    int x = CW_USEDEFAULT;
+    int y = CW_USEDEFAULT;
+    bool startMaximized = false;
+    LoadWindowState(x, y, winW, winH, startMaximized);
+
+    if (x == CW_USEDEFAULT || y == CW_USEDEFAULT) {
+        RECT work{};
+        SystemParametersInfoW(SPI_GETWORKAREA, 0, &work, 0);
+        if (work.right - work.left < winW) winW = work.right - work.left;
+        if (work.bottom - work.top < winH) winH = work.bottom - work.top;
+        x = work.left + ((work.right - work.left) - winW) / 2;
+        y = work.top + ((work.bottom - work.top) - winH) / 2;
+    }
 
     HWND hwnd = CreateWindowExW(0, kClassName, PL_APP_NAME, WS_OVERLAPPEDWINDOW | WS_VISIBLE, x, y,
                                 winW, winH, nullptr, nullptr, inst, nullptr);
@@ -1149,6 +1584,9 @@ int WINAPI WinMain(HINSTANCE inst, HINSTANCE, LPSTR, int) {
         MessageBoxW(hwnd, L"Direct2D 初始化失败，无法创建窗口。", PL_APP_NAME, MB_ICONERROR | MB_OK);
         return 1;
     }
+
+    UpdateLayout();
+    if (startMaximized) ShowWindow(hwnd, SW_MAXIMIZE);
 
     SetTimer(hwnd, kTimerTick, kTickMs, nullptr);
     UpdateTitle();
