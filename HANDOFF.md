@@ -337,6 +337,37 @@ bin\PhotoLite.exe --test-dpi 144 tests\images\big.jpg
 - 回归：`tools\test-contextmenu.ps1`（8 项断言：菜单能开、旋转真的是顺时针——用"暗半边从右侧
   跑到下方"判定、复制进了剪贴板、打开文件位置/属性都有对应窗口出现）。
 
+### 坑：从「桌面」目录运行的程序改不了壁纸（2026-11-24 实测，重要）
+
+现象：右键「设置为桌面背景」弹「没能设置桌面背景（系统错误 5）」——`SPI_SETDESKWALLPAPER`
+返回 FALSE，`GetLastError()` = 5（ERROR_ACCESS_DENIED）。
+
+排查方法：**同一个 exe，只换运行位置**（这一步定死了"不是代码问题"）：
+
+| 运行位置 | `SPI_SETDESKWALLPAPER` | `IDesktopWallpaper` COM |
+|---|---|---|
+| `…\Desktop\DSH工作区\杂项任务\photo-lite\bin` | 失败，err=5 | `CoCreateInstance` 0x80070005 |
+| `…\Desktop\DSH工作区\杂项任务`（同盘同区） | 失败，err=5 | — |
+| `%TEMP%` | **成功** | **成功 0** |
+| `C:\Users\Administrator` | **成功** | — |
+| `D:\` | **成功** | — |
+
+结论：与本项目代码无关——**桌面目录下运行的进程被安全软件整体拒绝"修改壁纸"这类系统设置**
+（本机装有火绒：`HipsDaemon` / `HipsTray`）。SPI 和 COM 两条路一起被拒，所以换 API、换参数、
+加清单、提前到窗口创建前调用统统无效（这些变体都试过了）。把 exe 从桌面目录复制出去立刻正常，
+实测「设为桌面背景」成功：注册表 `HKCU\Control Panel\Desktop\WallPaper` 从临时图变成目标图，
+且没有错误框。
+
+程序侧已做的处理：失败提示直接写出这条原因和解决办法（"把 PhotoLite.exe 复制到别的位置，或者
+在安全软件里给它放行"），而不是只说"系统拒绝了"。--verbose 时日志里另有一行 `SetAsWallpaper failed err=`。
+
+以后若要复测这条链路：先把 exe `Copy-Item` 到 `%TEMP%` 再跑（和"火绒拦删除/改名"是同一个套路）。
+
+### 桌面背景这一项的状态
+
+**功能正确、实测通过**（从非桌面目录运行）：右键 → 设置为桌面背景 → 系统壁纸真的换了、无错误框。
+只剩"桌面目录被环境封禁"这一外部限制，与代码无关。
+
 ### 坑：提权运行时 shell 不认我们
 
 - `SHOpenFolderAndSelectItems` 在**管理员身份**下返回 `0x80070005`（E_ACCESSDENIED）：

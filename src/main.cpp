@@ -1128,15 +1128,33 @@ void ConfirmAndDelete() {
     if (answer == IDYES) DeleteCurrent();
 }
 
-// 设置为桌面背景：改的是系统壁纸设置（和原版调同一个 API），图片文件本身不动。
+// 设置为桌面背景：走和原版相同的系统 API，改的是壁纸设置，图片文件本身不动。
+//
+// 实测坑（2026-11-24，本机装有火绒）：如果程序本身放在「桌面」目录下运行，这一步会被
+// 直接拒绝成 ERROR_ACCESS_DENIED(5)；把同一个 exe 复制到 %TEMP% / C:\Users\Administrator /
+// D:\ 再跑就成功。同一个环境下 IDesktopWallpaper 的 COM 接口也会一起被拒（0x80070005），
+// 所以不是 API 选型问题，是这个"位置"被安全软件整体封了。失败提示里要把这条讲出来，
+// 否则用户只会看到"系统拒绝了"这种没法行动的话。
 void SetAsWallpaper() {
     if (!HasImage() || g.doc.path.empty()) return;
-    if (!SystemParametersInfoW(SPI_SETDESKWALLPAPER, 0,
-                               const_cast<wchar_t*>(g.doc.path.c_str()),
-                               SPIF_UPDATEINIFILE | SPIF_SENDWININICHANGE)) {
-        MessageBoxW(g.hwnd, L"没能设置桌面背景，系统拒绝了这次修改。", PL_APP_NAME,
-                    MB_ICONWARNING | MB_OK);
+
+    SetLastError(0);
+    if (SystemParametersInfoW(SPI_SETDESKWALLPAPER, 0, const_cast<wchar_t*>(g.doc.path.c_str()),
+                              SPIF_UPDATEINIFILE | SPIF_SENDWININICHANGE)) {
+        return;
     }
+    const DWORD err = GetLastError();
+    if (gVerbose) {
+        LogTest(L"SetAsWallpaper failed err=" + std::to_wstring(err) + L" path=" + g.doc.path);
+    }
+    wchar_t msg[768];
+    swprintf(msg, 768,
+             L"没能设置桌面背景（系统错误 %lu）。\n\n"
+             L"如果轻影正放在「桌面」目录下运行，安全软件会拒绝这次修改——"
+             L"把 PhotoLite.exe 复制到别的位置（例如 D:\\轻影\\）再试，"
+             L"或者在安全软件里给它放行。",
+             static_cast<unsigned long>(err));
+    MessageBoxW(g.hwnd, msg, PL_APP_NAME, MB_ICONWARNING | MB_OK);
 }
 
 // 打开文件位置：优先用 shell 自己的接口去"打开所在文件夹并选中该文件"。
