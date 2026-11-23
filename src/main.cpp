@@ -85,6 +85,8 @@ struct App {
     bool trackingLeave = false;
     bool menuOpen = false;
     bool titleDirty = false;
+    D2D1_COLOR_F rowColor{};   // 底栏颜色跟随标题栏（含聚焦/失焦切换）
+    bool needRowColor = true;
 };
 
 App g;
@@ -157,6 +159,45 @@ float CanvasW() { const RECT c = CanvasRect(); return static_cast<float>(c.right
 float CanvasH() { const RECT c = CanvasRect(); return static_cast<float>(c.bottom - c.top); }
 float CanvasLeft() { return static_cast<float>(CanvasRect().left); }
 float CanvasTop() { return static_cast<float>(CanvasRect().top); }
+
+// 取窗口标题栏的真实颜色：标题栏在有焦点/无焦点、不同主题下的配色都不同，
+// 直接采屏幕像素比读系统设置更保真（取 9 个点的众数，避开图标和按钮）。
+D2D1_COLOR_F SampleCaptionColor() {
+    RECT rc{};
+    if (!g.hwnd || !GetWindowRect(g.hwnd, &rc)) return AppBackgroundColor();
+    const int width = rc.right - rc.left;
+    if (width <= 0) return AppBackgroundColor();
+
+    HDC screen = GetDC(nullptr);
+    if (!screen) return AppBackgroundColor();
+
+    const int y = rc.top + 8;
+    COLORREF best = CLR_INVALID;
+    int bestCount = 0;
+    for (int i = 1; i <= 9; ++i) {
+        const int x = rc.left + width * i / 10;
+        const COLORREF c = GetPixel(screen, x, y);
+        if (c == CLR_INVALID) continue;
+        int n = 0;
+        for (int j = 1; j <= 9; ++j) {
+            if (GetPixel(screen, rc.left + width * j / 10, y) == c) ++n;
+        }
+        if (n > bestCount) {
+            bestCount = n;
+            best = c;
+        }
+    }
+    ReleaseDC(nullptr, screen);
+
+    if (best == CLR_INVALID || bestCount < 3) return AppBackgroundColor();
+
+    D2D1_COLOR_F color;
+    color.r = GetRValue(best) / 255.0f;
+    color.g = GetGValue(best) / 255.0f;
+    color.b = GetBValue(best) / 255.0f;
+    color.a = 1.0f;
+    return color;
+}
 
 void UpdateLayout() {
     const RECT rc = ClientRect();
@@ -726,6 +767,15 @@ void OnPaint() {
     }
 
     if (!g.fullscreen) g.renderer.DrawMenuBar(g.ui, g.layout);
+
+    // 底栏底色 ＝ 标题栏颜色（聚焦/失焦自动跟随）
+    if (g.layout.hasToolbarRow) {
+        const RECT row = g.layout.toolbarRow;
+        g.renderer.FillRectF(
+            D2D1::RectF(static_cast<float>(row.left), static_cast<float>(row.top),
+                        static_cast<float>(row.right), static_cast<float>(row.bottom)),
+            g.rowColor);
+    }
     g.renderer.DrawToolBar(g.ui, g.layout);
 
     const HRESULT hr = g.renderer.End();
@@ -1076,6 +1126,15 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             g.dpi = GetDpiForWindow(hwnd);
             return 0;
 
+        // 焦点或主题变化 → 重新取标题栏颜色（底栏要跟着变）
+        case WM_ACTIVATE:
+        case WM_NCACTIVATE:
+        case WM_SETTINGCHANGE:
+        case WM_THEMECHANGED:
+        case 0x0320:   // WM_DWMCOLORIZATIONCOLORCHANGED
+            g.needRowColor = true;
+            break;
+
         case WM_SIZE: {
             const UINT w = LOWORD(lp);
             const UINT h = HIWORD(lp);
@@ -1144,6 +1203,13 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 if (g.titleDirty && now - g.lastViewChange >= 150) {
                     g.titleDirty = false;
                     UpdateTitle();
+                }
+
+                // 焦点/主题变化后重新采样标题栏颜色（延迟一拍，等 DWM 重绘完）
+                if (g.needRowColor) {
+                    g.needRowColor = false;
+                    g.rowColor = SampleCaptionColor();
+                    Repaint();
                 }
             }
             return 0;

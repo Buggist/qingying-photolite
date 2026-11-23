@@ -5,14 +5,14 @@
 
 #include <d2d1.h>
 
-// 浮动工具条上的按钮（顺序即显示顺序）
+// 浮动工具条上的按钮（顺序即显示顺序：播放居中，左边 4 个、右边 4 个）
 enum class ToolBtn : int {
     ZoomIn = 0,
     ZoomOut,
     Fit,
     Prev,
-    Next,
     Play,
+    Next,
     RotCCW,
     RotCW,
     Delete,

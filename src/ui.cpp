@@ -6,7 +6,7 @@ namespace {
 
 constexpr float kMenuBarH = 22.0f;    // 96 DPI 下的菜单条高度
 constexpr float kToolbarH = 44.0f;    // 工具条高度
-constexpr float kToolbarRowH = 64.0f; // 工具条独占的底部行高（上下留白）
+constexpr float kToolbarRowH = 54.0f; // 工具条独占的底部行高（上下留白）
 constexpr float kToolbarBtn = 32.0f;  // 普通按钮宽度
 constexpr float kToolbarCenter = 50.0f;
 constexpr float kToolbarGap = 3.0f;
