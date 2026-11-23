@@ -2,6 +2,7 @@
 #include "common.h"
 #include "image.h"
 #include "render.h"
+#include "theme.h"
 #include "selftest.h"
 
 #include <commdlg.h>
@@ -22,7 +23,6 @@ const wchar_t* kClassName = L"PhotoLiteMain";
 const UINT_PTR kTimerTick = 1;
 const UINT kTickMs = 70;
 
-const ULONGLONG kOverlayIdleMs = 2200;   // 鼠标静止多久后工具条开始淡出
 const ULONGLONG kMipIdleMs = 180;        // 缩放停手多久后生成高质量降采样图
 const int kSlideMs = 4000;
 const ULONGLONG kTooltipDelayMs = 550;   // 悬停多久出提示
@@ -85,8 +85,11 @@ struct App {
     bool trackingLeave = false;
     bool menuOpen = false;
     bool titleDirty = false;
-    D2D1_COLOR_F rowColor{};   // 底栏颜色跟随标题栏（含聚焦/失焦切换）
-    ULONGLONG rowColorRefineAt = 0;  // 预测之后延迟一次采样做修正
+    ChromeTheme theme;         // 标题栏/底栏配色（注册表推导，焦点切换零开销）
+    D2D1_COLOR_F rowColor{};   // 当前底栏颜色
+    UINT menuMetricsDpi = 0;   // 菜单文字宽度按 DPI 缓存，避免拖动窗口时反复测量
+    float menuFileW = 0.0f;
+    float menuOpenW = 0.0f;
 };
 
 App g;
@@ -152,123 +155,29 @@ RECT ClientRect() {
 // 图片可绘制区域（窗口态要扣掉顶部菜单条）
 RECT CanvasRect() { return g.layout.canvas; }
 
-float ClientW() { const RECT rc = ClientRect(); return static_cast<float>(rc.right - rc.left); }
-float ClientH() { const RECT rc = ClientRect(); return static_cast<float>(rc.bottom - rc.top); }
 
 float CanvasW() { const RECT c = CanvasRect(); return static_cast<float>(c.right - c.left); }
 float CanvasH() { const RECT c = CanvasRect(); return static_cast<float>(c.bottom - c.top); }
 float CanvasLeft() { return static_cast<float>(CanvasRect().left); }
 float CanvasTop() { return static_cast<float>(CanvasRect().top); }
 
-// 取窗口标题栏的真实颜色：标题栏在有焦点/无焦点、不同主题下的配色都不同，
-// 直接采屏幕像素比读系统设置更保真（取 9 个点的众数，避开图标和按钮）。
-D2D1_COLOR_F SampleCaptionColor() {
-    RECT rc{};
-    if (!g.hwnd || !GetWindowRect(g.hwnd, &rc)) return AppBackgroundColor();
-    const int width = rc.right - rc.left;
-    if (width <= 0) return AppBackgroundColor();
-
-    // 自己的标题栏必须没被别的窗口挡住，否则采到的是别人的颜色
-    POINT probe{};
-    probe.x = rc.left + width / 2;
-    probe.y = rc.top + 8;
-    const HWND atPoint = WindowFromPoint(probe);
-    if (!atPoint || GetAncestor(atPoint, GA_ROOT) != g.hwnd) {
-        D2D1_COLOR_F white;
-        white.r = 1.0f; white.g = 1.0f; white.b = 1.0f; white.a = 1.0f;  // 系统非活动标题栏默认色
-        return white;
-    }
-
-    HDC screen = GetDC(nullptr);
-    if (!screen) return AppBackgroundColor();
-
-    const int y = rc.top + 8;
-    COLORREF best = CLR_INVALID;
-    int bestCount = 0;
-    for (int i = 1; i <= 9; ++i) {
-        const int x = rc.left + width * i / 10;
-        const COLORREF c = GetPixel(screen, x, y);
-        if (c == CLR_INVALID) continue;
-        int n = 0;
-        for (int j = 1; j <= 9; ++j) {
-            if (GetPixel(screen, rc.left + width * j / 10, y) == c) ++n;
-        }
-        if (n > bestCount) {
-            bestCount = n;
-            best = c;
-        }
-    }
-    ReleaseDC(nullptr, screen);
-
-    if (best == CLR_INVALID || bestCount < 3) return AppBackgroundColor();
-
-    D2D1_COLOR_F color;
-    color.r = GetRValue(best) / 255.0f;
-    color.g = GetGValue(best) / 255.0f;
-    color.b = GetBValue(best) / 255.0f;
-    color.a = 1.0f;
-    return color;
-}
-
-// 直接算出标题栏配色（瞬时，不等 DWM 的过渡动画）：
-// ColorPrevalence=1 时，聚焦＝强调色（AccentColor 是 ABGR），失焦＝浅色主题白/深色主题深灰。
-D2D1_COLOR_F PredictCaptionColor(bool focused) {
-    DWORD colorPrevalence = 1;
-    DWORD accentRaw = 0;
-    bool haveAccent = false;
-
-    HKEY key = nullptr;
-    if (RegOpenKeyExW(HKEY_CURRENT_USER, L"Software\\Microsoft\\Windows\\DWM", 0, KEY_READ, &key) ==
-        ERROR_SUCCESS) {
-        DWORD type = 0;
-        DWORD size = sizeof(DWORD);
-        if (RegQueryValueExW(key, L"ColorPrevalence", nullptr, &type,
-                             reinterpret_cast<LPBYTE>(&colorPrevalence), &size) != ERROR_SUCCESS) {
-            colorPrevalence = 1;
-        }
-        size = sizeof(DWORD);
-        type = 0;
-        if (RegQueryValueExW(key, L"AccentColor", nullptr, &type, reinterpret_cast<LPBYTE>(&accentRaw),
-                             &size) == ERROR_SUCCESS && type == REG_DWORD) {
-            haveAccent = true;
-        }
-        RegCloseKey(key);
-    }
-
-    DWORD lightTheme = 1;
-    key = nullptr;
-    if (RegOpenKeyExW(HKEY_CURRENT_USER, L"Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize", 0,
-                      KEY_READ, &key) == ERROR_SUCCESS) {
-        DWORD type = 0;
-        DWORD size = sizeof(DWORD);
-        if (RegQueryValueExW(key, L"AppsUseLightTheme", nullptr, &type,
-                             reinterpret_cast<LPBYTE>(&lightTheme), &size) != ERROR_SUCCESS) {
-            lightTheme = 1;
-        }
-        RegCloseKey(key);
-    }
-
-    D2D1_COLOR_F c;
-    c.a = 1.0f;
-    if (focused && colorPrevalence == 1 && haveAccent) {
-        c.r = (accentRaw & 0xFF) / 255.0f;
-        c.g = ((accentRaw >> 8) & 0xFF) / 255.0f;
-        c.b = ((accentRaw >> 16) & 0xFF) / 255.0f;
-        return c;
-    }
-    const float v = (lightTheme != 0) ? 1.0f : (0x20 / 255.0f);
-    c.r = v;
-    c.g = v;
-    c.b = v;
-    return c;
+// 菜单文字宽度只在 DPI 变化后重新测量；窗口拖动时 WM_SIZE 会高频触发，不能每次都建文本布局
+void RefreshMenuMetrics() {
+    if (g.menuMetricsDpi == g.dpi && g.menuFileW > 0.0f && g.menuOpenW > 0.0f) return;
+    const float fileW = g.renderer.MeasureText(L"文件(F)", UiFont::Menu);
+    const float openW = g.renderer.MeasureText(L"打开(O)", UiFont::Menu);
+    if (fileW <= 0.0f || openW <= 0.0f) return;   // 渲染层尚未就绪
+    g.menuFileW = fileW;
+    g.menuOpenW = openW;
+    g.menuMetricsDpi = g.dpi;
 }
 
 void UpdateLayout() {
     const RECT rc = ClientRect();
     const float s = (g.dpi > 0) ? static_cast<float>(g.dpi) / 96.0f : 1.0f;
-    const float wFile = g.renderer.MeasureText(L"文件(F)", UiFont::Menu);
-    const float wOpen = g.renderer.MeasureText(L"打开(O)", UiFont::Menu);
-    g.layout = ComputeLayout(rc.right - rc.left, rc.bottom - rc.top, s, g.fullscreen, g.slideshow, wFile, wOpen);
+    RefreshMenuMetrics();
+    g.layout = ComputeLayout(rc.right - rc.left, rc.bottom - rc.top, s, g.fullscreen, g.slideshow,
+                             g.menuFileW, g.menuOpenW);
 }
 
 void RefreshUiModel() {
@@ -1194,16 +1103,15 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         case WM_ACTIVATE:
         case WM_NCACTIVATE:
             // 先按系统配色公式立刻定色（0 延迟），350ms 后再采样校正一次
-            g.rowColor = PredictCaptionColor(wp != 0);
-            g.rowColorRefineAt = NowMs() + 350;
+            g.rowColor = g.theme.CaptionColor(wp != 0);
             Repaint();
             break;
 
         case WM_SETTINGCHANGE:
         case WM_THEMECHANGED:
         case 0x0320:   // WM_DWMCOLORIZATIONCOLORCHANGED
-            g.rowColor = PredictCaptionColor(GetForegroundWindow() == hwnd);
-            g.rowColorRefineAt = NowMs() + 350;
+            g.theme.Invalidate();
+            g.rowColor = g.theme.CaptionColor(GetForegroundWindow() == hwnd);
             Repaint();
             break;
 
@@ -1278,19 +1186,6 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 }
 
                 // 焦点/主题变化后重新采样标题栏颜色（延迟一拍，等 DWM 重绘完）
-                if (g.rowColorRefineAt && now >= g.rowColorRefineAt) {
-                    g.rowColorRefineAt = 0;
-                    // 校正值只在"与预测接近"时采纳：否则可能采到过渡动画的中间色
-                    const D2D1_COLOR_F sampled = SampleCaptionColor();
-                    const D2D1_COLOR_F predicted =
-                        PredictCaptionColor(GetForegroundWindow() == g.hwnd);
-                    if (std::fabs(sampled.r - predicted.r) < 0.25f &&
-                        std::fabs(sampled.g - predicted.g) < 0.25f &&
-                        std::fabs(sampled.b - predicted.b) < 0.25f) {
-                        g.rowColor = sampled;
-                        Repaint();
-                    }
-                }
             }
             return 0;
 
@@ -1417,7 +1312,6 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             g.ui.hoverBtn = -1;
             g.ui.hoverMenu = -1;
             g.ui.tipBtn = -1;
-            if (!g.dragging) g.lastMouseMove = NowMs() - kOverlayIdleMs - 400;
             Repaint();
             return 0;
 
@@ -1715,8 +1609,7 @@ int WINAPI WinMain(HINSTANCE inst, HINSTANCE, LPSTR, int) {
     }
 
     UpdateLayout();
-    g.rowColor = PredictCaptionColor(true);
-    g.rowColorRefineAt = NowMs() + 350;
+    g.rowColor = g.theme.CaptionColor(true);
     if (startMaximized) ShowWindow(hwnd, SW_MAXIMIZE);
 
     SetTimer(hwnd, kTimerTick, kTickMs, nullptr);

@@ -16,12 +16,6 @@ struct View {
     bool fitMode = true;
 };
 
-struct Overlay {
-    std::wstring title;
-    std::wstring counter;
-    std::wstring zoom;
-    float alpha = 1.0f;
-};
 
 // 图像绘制变换（渲染与离屏自检共用，保证两条路径一致）
 D2D1_MATRIX_3X2_F MakeImageTransform(float bmpW, float bmpH, int rotation, float scale, float tx,
@@ -56,7 +50,6 @@ public:
     bool Begin();
     void Clear(D2D1_COLOR_F color);
     void DrawImage(float effectiveScale, float tx, float ty, int rotation);
-    void DrawOverlay(const Overlay& overlay, float width, float height);
     void DrawHint(const std::wstring& text, float width, float height);
     HRESULT End();
 
@@ -71,8 +64,7 @@ public:
     void FillCircleF(float cx, float cy, float radius, D2D1_COLOR_F color);
     void StrokeCircleF(float cx, float cy, float radius, float width, D2D1_COLOR_F color);
     void DrawLineF(float x1, float y1, float x2, float y2, float width, D2D1_COLOR_F color);
-    void FillTriangleF(const D2D1_POINT_2F& a, const D2D1_POINT_2F& b, const D2D1_POINT_2F& c,
-                       D2D1_COLOR_F color);
+
 
     // btn = ToolBtn；box 为该按钮的命中区，图标画在中心
     void DrawToolIcon(int btn, const D2D1_RECT_F& box, D2D1_COLOR_F color);
@@ -86,7 +78,6 @@ private:
     bool EnsureDevice();
     bool RebuildBitmaps();
     bool EnsureBrush();
-    bool EnsureUnitTriangle();
     void RecreateTextFormats();
 
     HWND hwnd_ = nullptr;
@@ -115,5 +106,4 @@ private:
     UINT bmpW_ = 0;
     UINT bmpH_ = 0;
 
-    ComPtr<ID2D1PathGeometry> unitTri_;   // 预先建好的单位三角形（绘制期间不能新建几何体）
 };

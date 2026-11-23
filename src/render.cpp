@@ -118,7 +118,6 @@ bool Renderer::Init(HWND hwnd) {
 void Renderer::Shutdown() {
     bitmap_.Reset();
     brush_.Reset();
-    unitTri_.Reset();
     fmtLeft_.Reset();
     fmtRight_.Reset();
     fmtCenter_.Reset();
@@ -224,7 +223,6 @@ bool Renderer::EnsureDevice() {
     rt_->SetDpi(96.0f, 96.0f);
 
     EnsureBrush();
-    EnsureUnitTriangle();
     if (srcDirty_ || !bitmap_) RebuildBitmaps();
     return true;
 }
@@ -237,7 +235,6 @@ bool Renderer::AttachTarget(ID2D1RenderTarget* target) {
     rt_->SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
     rt_->SetDpi(96.0f, 96.0f);
     EnsureBrush();
-    EnsureUnitTriangle();
     if (srcDirty_ || !bitmap_) RebuildBitmaps();
     return true;
 }
@@ -336,45 +333,6 @@ void Renderer::DrawImage(float effectiveScale, float tx, float ty, int rotation)
     rt_->SetTransform(kIdentity);
 }
 
-void Renderer::DrawOverlay(const Overlay& overlay, float width, float height) {
-    if (!rt_ || !brush_ || overlay.alpha <= 0.01f) return;
-
-    const float margin = 16.0f * uiScale_;
-    const float barH = 36.0f * uiScale_;
-    const float top = height - margin - barH;
-    if (top < 0.0f) return;
-
-    const D2D1_RECT_F bar = D2D1::RectF(margin, top, width - margin, top + barH);
-    D2D1_ROUNDED_RECT rr;
-    rr.rect = bar;
-    rr.radiusX = 8.0f * uiScale_;
-    rr.radiusY = 8.0f * uiScale_;
-
-    brush_->SetColor(D2D1::ColorF(0.0f, 0.0f, 0.0f, 0.55f * overlay.alpha));
-    rt_->FillRoundedRectangle(rr, brush_.Get());
-
-    brush_->SetColor(D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.95f * overlay.alpha));
-
-    const float pad = 14.0f * uiScale_;
-    const float rightZone = 190.0f * uiScale_;
-
-    if (fmtLeft_ && !overlay.title.empty()) {
-        D2D1_RECT_F r = D2D1::RectF(bar.left + pad, bar.top, bar.right - pad - rightZone, bar.bottom);
-        rt_->DrawText(overlay.title.c_str(), static_cast<UINT32>(overlay.title.size()), fmtLeft_.Get(),
-                      r, brush_.Get());
-    }
-
-    std::wstring right = overlay.counter;
-    if (!overlay.zoom.empty()) {
-        if (!right.empty()) right += L"    ";
-        right += overlay.zoom;
-    }
-    if (fmtRight_ && !right.empty()) {
-        D2D1_RECT_F r = D2D1::RectF(bar.right - pad - rightZone, bar.top, bar.right - pad, bar.bottom);
-        rt_->DrawText(right.c_str(), static_cast<UINT32>(right.size()), fmtRight_.Get(), r,
-                      brush_.Get());
-    }
-}
 
 void Renderer::DrawHint(const std::wstring& text, float width, float height) {
     if (!rt_ || !brush_ || !fmtCenter_) return;
@@ -466,48 +424,7 @@ void Renderer::DrawLineF(float x1, float y1, float x2, float y2, float width, D2
     rt_->DrawLine(D2D1::Point2F(x1, y1), D2D1::Point2F(x2, y2), brush_.Get(), width);
 }
 
-void Renderer::FillTriangleF(const D2D1_POINT_2F& a, const D2D1_POINT_2F& b, const D2D1_POINT_2F& c,
-                             D2D1_COLOR_F color) {
-    if (!rt_ || !brush_ || !factory_) return;
-    // 注意：不能在 BeginDraw 期间创建几何体（会让 EndDraw 返回 D2DERR_WRONG_STATE）。
-    // 所以预先建好一个单位三角形，绘制时用仿射矩阵映射到目标三点。
-    if (!EnsureUnitTriangle()) return;
 
-    D2D1_MATRIX_3X2_F saved{};
-    rt_->GetTransform(&saved);
-
-    D2D1_MATRIX_3X2_F m{};
-    m.m11 = b.x - a.x;
-    m.m12 = b.y - a.y;
-    m.m21 = c.x - a.x;
-    m.m22 = c.y - a.y;
-    m.dx = a.x;
-    m.dy = a.y;
-    rt_->SetTransform(m);
-
-    brush_->SetColor(color);
-    rt_->FillGeometry(unitTri_.Get(), brush_.Get());
-
-    rt_->SetTransform(saved);
-}
-
-bool Renderer::EnsureUnitTriangle() {
-    if (unitTri_) return true;
-    if (!factory_) return false;
-
-    ComPtr<ID2D1PathGeometry> geo;
-    if (FAILED(factory_->CreatePathGeometry(geo.Put())) || !geo) return false;
-    ComPtr<ID2D1GeometrySink> sink;
-    if (FAILED(geo->Open(sink.Put())) || !sink) return false;
-    sink->BeginFigure(D2D1::Point2F(0.0f, 0.0f), D2D1_FIGURE_BEGIN_FILLED);
-    sink->AddLine(D2D1::Point2F(1.0f, 0.0f));
-    sink->AddLine(D2D1::Point2F(0.0f, 1.0f));
-    sink->EndFigure(D2D1_FIGURE_END_CLOSED);
-    if (FAILED(sink->Close())) return false;
-
-    unitTri_ = std::move(geo);
-    return static_cast<bool>(unitTri_);
-}
 
 void Renderer::DrawToolIcon(int btn, const D2D1_RECT_F& box, D2D1_COLOR_F color) {
     if (!rt_ || !brush_) return;
@@ -524,9 +441,7 @@ void Renderer::DrawToolIcon(int btn, const D2D1_RECT_F& box, D2D1_COLOR_F color)
     const auto line = [&](float x1, float y1, float x2, float y2, float w) {
         DrawLineF(ox + x1 * k, oy + y1 * k, ox + x2 * k, oy + y2 * k, w, color);
     };
-    const auto tri = [&](float ax, float ay, float bx, float by, float cx, float cy) {
-        FillTriangleF(P(ax, ay), P(bx, by), P(cx, cy), color);
-    };
+
     const auto circle = [&](float cx, float cy, float r, bool filled, float w) {
         if (filled) {
             FillCircleF(ox + cx * k, oy + cy * k, r * k, color);

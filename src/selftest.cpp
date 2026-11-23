@@ -140,11 +140,18 @@ int RunSelfTest(const std::wstring& inPath, const std::wstring& outPath, int can
 
     // 可选：强制走缩放副本路径，验证 mip 的缩放折算是否正确
     float drawScale = scale;
+    double mipMs = 0.0;
+    double setSourceMs = 0.0;
     if (mipK > 0 && mipK < 8) {
         const UINT mw = std::max<UINT>(1, doc.width >> mipK);
         const UINT mh = std::max<UINT>(1, doc.height >> mipK);
-        if (ScaleImage(wic.Get(), pixels.Get(), mw, mh, mipConv)) {
+        const LONGLONG tMip = now();
+        const bool mipOk = ScaleImage(wic.Get(), pixels.Get(), mw, mh, mipConv);
+        mipMs = static_cast<double>(ms(now() - tMip));
+        if (mipOk) {
+            const LONGLONG tSrc = now();
             renderer.SetSource(pixels.Get(), mipConv.Get(), mw, mh);
+            setSourceMs = static_cast<double>(ms(now() - tSrc));
             drawScale = scale * static_cast<float>(doc.width) / static_cast<float>(mw);
         }
     }
@@ -156,14 +163,7 @@ int RunSelfTest(const std::wstring& inPath, const std::wstring& outPath, int can
         renderer.Clear(D2D1::ColorF(0.0f, 0.0f, 0.0f, 1.0f));
         renderer.DrawImage(drawScale, tx, ty, rotationDeg);
 
-        Overlay ov;
-        ov.title = FileNameOf(doc.path);
-        ov.counter = L"1 / 1";
-        ov.zoom = std::to_wstring(static_cast<int>(std::lround(scale * 100.0f))) + L"%";
-        ov.alpha = 1.0f;
-        renderer.DrawOverlay(ov, static_cast<float>(canvasW), static_cast<float>(canvasH));
-
-        hr = renderer.End();
+      hr = renderer.End();
     }
     const double renderMs = ms(now() - t2);
 
@@ -186,6 +186,8 @@ int RunSelfTest(const std::wstring& inPath, const std::wstring& outPath, int can
     emit(L"canvas=%dx%d\n", canvasW, canvasH);
     emit(L"scale=%.4f\n", static_cast<double>(scale));
     emit(L"mipK=%d\n", mipK);
+    emit(L"mipMs=%.2f\n", mipMs);
+    emit(L"setSourceMs=%.2f\n", setSourceMs);
     emit(L"drawScale=%.4f\n", static_cast<double>(drawScale));
     emit(L"decodeMs=%.2f\n", decodeMs);
     emit(L"renderMs=%.2f\n", renderMs);
