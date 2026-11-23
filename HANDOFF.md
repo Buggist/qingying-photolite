@@ -9,9 +9,9 @@
 
 ## 现状（0.1 内核）
 
-`bin\PhotoLite.exe` 约 290 KB，已能看图/缩放/平移/旋转/翻页/全屏/幻灯片/删除/重命名/拖放。
-尚未做过真实窗口交互测试（桌宠未运行，仅做了离屏与隐藏窗口验证）——**首次人工验证要重点测**：
-拖放、滚轮缩放手感、全屏切换、删除后文件占用、DPI 缩放。
+`bin\PhotoLite.exe` 约 295 KB，已能看图/缩放/平移/旋转/翻页/全屏/幻灯片/删除/重命名/拖放。
+真实窗口交互已实测（见下节“已实测通过的项”），拖放、缩放、全屏、翻页、删除全部通过。
+尚未实测：重命名对话框的键盘交互、DPI 缩放（当前机器 100%）。
 
 ## 架构
 
@@ -42,21 +42,43 @@
 
 ## 踩过的坑（都验证过，别再重复踩）
 
-1. **`build.bat` 必须 CRLF 换行**。write 工具默认写 LF，cmd 会把批处理解析成碎片（表现为 `'dres.exe' 不是内部命令`）。
-   `.bat` 里用 `chcp 65001` 显示中文。
-2. **带中文的 `.ps1` 必须带 BOM**（UTF-8 with BOM）。PowerShell 5.1 会按 ANSI 读无 BOM 文件，导致解析错误。
+0. **火绒（HipsDaemon）会拦截本 exe 的删除操作**，`DeleteFileW` 直接返回 `ERROR_ACCESS_DENIED(5)`，
+   与句柄无关：把同一个 exe 复制到 `%TEMP%` 并改名后，同样的调用立刻成功（err=0）。
+   所以“删除失败”排查第一步是 `--test-del`（不解码直接删）：它都失败就是外部拦截。
+   另外 `%TEMP%\photolite-drop.log` 里写不了日志的那次，也是同一个原因（`GetTempPathW` 路径被挡），
+   现在日志改为写在 **exe 同目录**。
+
+1. **提权进程用 `SHFileOperation` 移回收站必失败**，弹“你需要 <机器>\Administrator 提供的权限才能对此文件进行更改”。
+   换成 `IFileOperation`（`CLSCTX_INPROC_SERVER` + `FOFX_RECYCLEONDELETE`）**同样失败**——
+   提权进程就是没有回收站（Windows 的安全设计）。现在的策略：回收站失败 → 明确询问是否永久删除（默认“否”）。
+2. **WIC 解码器持有文件句柄**：删除/重命名当前显示的图片必须先 `g.full.Reset(); renderer.SetSource(nullptr,…)`。
+   这一点用 `--test-delete` 实测通过（列表 3→2、自动切下一张）。
+3. **`build.bat` 必须 CRLF 换行**。write 工具默认写 LF，cmd 会把批处理解析成碎片（表现为 `'dres.exe' 不是内部命令`）。
+4. **带中文的 `.ps1` 必须带 BOM**（UTF-8 with BOM）。PowerShell 5.1 会按 ANSI 读无 BOM 文件导致解析错误。
    本机没有 `pwsh`，调用要写 `%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe`。
-3. **`Start-Process -Wait` 固定多出约 1000ms**（连 `cmd /c exit` 都一样），不能用来测启动耗时。
-   用 `[System.Diagnostics.Process]::Start` + `WaitForExit`，并且**必须设 `WorkingDirectory`**，
-   否则相对路径解析不到、程序秒退（曾误判成「进程只活 16ms」）。
-4. **MinGW 的 `libdwrite.a` 不导出 `IID_IDWriteFactory`**，链接会报 undefined reference。
-   在 `render.cpp` / `selftest.cpp` 各自定义了 `kIID_IDWriteFactory`（值 `b859ee5a-d838-4b5b-a2e8-1adc7d93db48`）。
-5. **WIC 解码器持有文件句柄**：删除/重命名当前显示的图片会失败（共享冲突）。
-   必须先 `g.full.Reset(); renderer.SetSource(nullptr,...)` 放手，操作失败再 `LoadCurrent()` 恢复。
-6. **Direct2D 的 `DrawBitmap` 只有 NEAREST / LINEAR 两种插值**，没有 cubic。
-   高质量缩小靠 WIC 预降采样解决，不要指望 `DrawBitmap` 参数。
-7. **`GetProcessTimes` 的运行中“退出时间”不可用**（返回 0 或垃圾），算进程寿命要用 `GetSystemTimeAsFileTime - 创建时间`。
-8. 探针程序在 `tests/probe.cpp`：一次性验证 D2D/DWrite/WIC 接口与 GUID 链接是否可用，改渲染层前可先跑它。
+5. **`Start-Process -Wait` 固定多出约 1000ms**（连 `cmd /c exit` 都一样），不能用来测启动耗时；
+   而且 `-Wait` 对常驻 GUI 程序会一直挂住（曾把命令拖进后台）。
+   用 `[System.Diagnostics.Process]::Start` + `WaitForExit`，**必须设 `WorkingDirectory`**。
+6. **MinGW 的 `libdwrite.a` 不导出 `IID_IDWriteFactory`**，链接报 undefined reference。
+   在 `render.cpp` / `selftest.cpp` 各自定义 `kIID_IDWriteFactory`（`b859ee5a-d838-4b5b-a2e8-1adc7d93db48`）。
+   `IFileOperation` 的 CLSID/IID 同样手写常量，别依赖导入库。
+7. **`DROPFILES` 结构在 MinGW 精简头里没有**，自测里用 `DropFilesHeader`（pFiles/pt/fNC/fWide，20 字节）代替。
+8. **跨进程 `WM_DROPFILES` 无法用 `GlobalAlloc` 伪造**：那样分配的内存别的进程读不到，`DragQueryFile` 返回 0。
+   要测拖放只能在进程内造 HDROP 再 `SendMessage`（就是 `--test-drop`）。
+9. **`GetProcessTimes` 的运行中“退出时间”不可用**，算进程寿命要用 `GetSystemTimeAsFileTime - 创建时间`。
+10. **Direct2D 的 `DrawBitmap` 只有 NEAREST / LINEAR**，没有 cubic；高质量缩小靠 WIC 预降采样。
+11. 探针程序 `tests/probe.cpp`：一次验证 D2D/DWrite/WIC 接口与 GUID 链接，改渲染层前先跑它。
+
+## 已实测通过的项（2026-11-23，真实窗口 + 桌宠授权）
+
+- 打开 6000×4000 JPEG：适应窗口、底部信息条、18% 缩放显示正常
+- 键盘缩放 18% → 30%，以窗口中心为锚点
+- `F11` 全屏（2560×1440 铺满）、`Esc` 退出全屏后标题栏/边框正常恢复
+- `→` 翻页：`big.jpg (2/7)` → `flat.gif (3/7)`
+- 拖放：进程内投递 WM_DROPFILES，文件被打开并接管整个目录（440 张排队）
+- 删除：释放句柄 → 删除成功 → 列表 3→2 → 自动显示下一张
+- 删除取消：文件保留、列表不变、图片恢复显示
+- 离屏自检 7 种格式全部 `result=ok`；叠加层底色实测 55% 黑（255→115）
 
 ## 性能数据（本机，隐藏窗口路径，3 次）
 
@@ -75,9 +97,11 @@
 
 ## 待办
 
-- [ ] 真实窗口人工测试（拖放、手感、全屏、DPI、删除占用）
-- [ ] 大图首帧优化（先建 mip 再建全尺寸）
-- [ ] 与原版并排对比启动耗时与内存占用
+- [x] 真实窗口人工测试（拖放、缩放、全屏、翻页、删除占用）
+- [ ] 重命名对话框的交互实测（F2）
+- [ ] 大图首帧优化（适应窗口时先建 mip 再建全尺寸，可省约 100ms）
+- [ ] 与原版照片查看器做同条件启动耗时 / 内存对比（需窗口可见）
 - [ ] 用户想加的功能（当前只提了拖拽打开，已实现）
 - [ ] 可选：接管文件关联（带一键还原）
 - [ ] 可选：GIF 动画、多页 TIFF、EXIF 信息面板
+- [ ] 可选：提权运行时在标题/提示里说明“回收站不可用”

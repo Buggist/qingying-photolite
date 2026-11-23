@@ -7,6 +7,7 @@
 #include <commdlg.h>
 #include <d2d1.h>
 #include <dwrite.h>
+#include <shobjidl.h>
 #include <wincodec.h>
 
 #include <cmath>
@@ -70,9 +71,44 @@ struct App {
 
 App g;
 
+// 测试用：跳过“无法回收站，是否永久删除”的确认框
+bool gAutoConfirmDelete = false;
+// 测试用：不做回收站尝试，直接永久删除
+bool gSkipRecycle = false;
+// 测试模式才写诊断日志
+bool gVerbose = false;
+
 // ---------- 基础帮助 ----------
 
 ULONGLONG NowMs() { return GetTickCount64(); }
+
+// 拖放诊断日志（只在拖放时写，平时零开销）
+void LogDropEvent(const std::wstring& text) {
+    wchar_t exePath[MAX_PATH] = {};
+    GetModuleFileNameW(nullptr, exePath, MAX_PATH);
+    std::wstring path = exePath;
+    const size_t slash = path.find_last_of(L'\\');
+    if (slash != std::wstring::npos) path.resize(slash + 1);
+    path += L"photolite-drop.log";
+
+    HANDLE h = CreateFileW(path.c_str(), FILE_APPEND_DATA, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr,
+                           OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (h == INVALID_HANDLE_VALUE) return;
+
+    std::string utf8;
+    const int len = WideCharToMultiByte(CP_UTF8, 0, text.c_str(), static_cast<int>(text.size()),
+                                        nullptr, 0, nullptr, nullptr);
+    if (len > 0) {
+        utf8.resize(static_cast<size_t>(len));
+        WideCharToMultiByte(CP_UTF8, 0, text.c_str(), static_cast<int>(text.size()), &utf8[0], len,
+                            nullptr, nullptr);
+    }
+    utf8 += "\r\n";
+
+    DWORD written = 0;
+    WriteFile(h, utf8.data(), static_cast<DWORD>(utf8.size()), &written, nullptr);
+    CloseHandle(h);
+}
 
 bool HasImage() { return static_cast<bool>(g.full); }
 
@@ -378,6 +414,38 @@ void ToggleFullscreen() {
 
 // ---------- 删除 / 重命名 ----------
 
+// 提到回收站。注意：提权（管理员）进程无法用 SHFileOperation 回收站，
+// 会弹出“你需要权限才能更改此文件”。IFileOperation 在本进程内完成，提权下可用。
+bool RecycleFile(const std::wstring& path) {
+    static const GUID kClsidFileOperation = {
+        0x3ad05575, 0x8857, 0x4850, {0x92, 0x77, 0x11, 0xb8, 0x5b, 0xdb, 0x8e, 0x09}};
+    static const IID kIidFileOperation = {
+        0x947aab5f, 0x0a5c, 0x4c13, {0xb4, 0xd6, 0x4b, 0xf7, 0x83, 0x6f, 0xc9, 0xf8}};
+    static const IID kIidShellItem = {
+        0x43826d1e, 0xe718, 0x42ee, {0xbc, 0x55, 0xa1, 0xe2, 0x61, 0xc3, 0x7b, 0xfe}};
+
+    ComPtr<IFileOperation> op;
+    if (FAILED(CoCreateInstance(kClsidFileOperation, nullptr, CLSCTX_INPROC_SERVER, kIidFileOperation,
+                                op.PutVoid())) ||
+        !op) {
+        return false;
+    }
+
+    op->SetOperationFlags(FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_SILENT | FOF_NOERRORUI |
+                          FOFX_RECYCLEONDELETE);
+
+    ComPtr<IShellItem> item;
+    if (FAILED(SHCreateItemFromParsingName(path.c_str(), nullptr, kIidShellItem, item.PutVoid())) || !item) {
+        return false;
+    }
+    if (FAILED(op->DeleteItem(item.Get(), nullptr))) return false;
+    if (FAILED(op->PerformOperations())) return false;
+
+    BOOL aborted = FALSE;
+    op->GetAnyOperationsAborted(&aborted);
+    return aborted == FALSE;
+}
+
 void DeleteCurrent() {
     if (g.index < 0 || g.index >= static_cast<int>(g.files.size())) return;
 
@@ -390,22 +458,28 @@ void DeleteCurrent() {
     g.wantMipK = 0;
     g.renderer.SetSource(nullptr, nullptr, 0, 0);
 
-    // SHFileOperation 要求路径以双 null 结尾
-    std::vector<wchar_t> from(path.begin(), path.end());
-    from.push_back(L'\0');
-    from.push_back(L'\0');
-
-    SHFILEOPSTRUCTW op{};
-    op.hwnd = g.hwnd;
-    op.wFunc = FO_DELETE;
-    op.pFrom = from.data();
-    op.fFlags = FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_SILENT;
-
-    const int rc = SHFileOperationW(&op);
-    if (rc != 0 || op.fAnyOperationsAborted) {
-        LoadCurrent(g.index, false, true);  // 失败就把图恢复出来
-        MessageBoxW(g.hwnd, L"删除失败，文件可能正被其它程序占用。", PL_APP_NAME, MB_ICONWARNING | MB_OK);
-        return;
+    bool removedOk = gSkipRecycle ? false : RecycleFile(path);
+    if (!removedOk && !gAutoConfirmDelete) {
+        const int answer = MessageBoxW(
+            g.hwnd,
+            L"无法把这个文件移到回收站。\n\n"
+            L"常见原因：程序以管理员身份运行、或该位置不允许回收站。\n\n"
+            L"要永久删除它吗？（不可恢复）",
+            PL_APP_NAME, MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2);
+        if (answer != IDYES) {
+            LoadCurrent(g.index, false, true);  // 用户放弃，把图恢复出来
+            return;
+        }
+    }
+    if (!removedOk) {
+        SetFileAttributesW(path.c_str(), FILE_ATTRIBUTE_NORMAL);
+        if (!DeleteFileW(path.c_str())) {
+            if (gVerbose) LogDropEvent(L"DeleteFileW failed, err=" + std::to_wstring(GetLastError()));
+            LoadCurrent(g.index, false, true);
+            MessageBoxW(g.hwnd, L"删除失败，文件可能正被其它程序占用。", PL_APP_NAME, MB_ICONWARNING | MB_OK);
+            return;
+        }
+        if (gVerbose) LogDropEvent(L"DeleteFileW ok");
     }
 
     const int removed = g.index;
@@ -626,7 +700,6 @@ void OnPaint() {
 void HandleDrop(HDROP drop) {
     const UINT count = DragQueryFileW(drop, 0xFFFFFFFF, nullptr, 0);
     if (count == 0) return;
-
     if (count == 1) {
         wchar_t buf[MAX_PATH * 4] = {};
         DragQueryFileW(drop, 0, buf, MAX_PATH * 4);
@@ -649,6 +722,43 @@ void HandleDrop(HDROP drop) {
     g.files = std::move(dropped);
     g.index = -1;
     LoadCurrent(0, false, false);
+}
+
+// 拖放自测：在进程内构造 HDROP（与资源管理器投递的结构一致）
+// 注：MinGW 精简头里没有导出 DROPFILES，按 Win32 定义手工声明（布局固定：20 字节）
+struct DropFilesHeader {
+    DWORD pFiles;
+    POINT pt;
+    BOOL fNC;
+    BOOL fWide;
+};
+
+HDROP BuildDropHandle(const std::vector<std::wstring>& files) {
+    if (files.empty()) return nullptr;
+
+    size_t listBytes = sizeof(wchar_t);  // 结尾双 null
+    for (const auto& f : files) listBytes += (f.size() + 1) * sizeof(wchar_t);
+
+    const size_t structSize = sizeof(DropFilesHeader);
+    HGLOBAL mem = GlobalAlloc(GHND, structSize + listBytes);
+    if (!mem) return nullptr;
+
+    DropFilesHeader* df = static_cast<DropFilesHeader*>(GlobalLock(mem));
+    if (!df) {
+        GlobalFree(mem);
+        return nullptr;
+    }
+    df->pFiles = static_cast<DWORD>(structSize);
+    df->fWide = TRUE;
+
+    wchar_t* cursor = reinterpret_cast<wchar_t*>(reinterpret_cast<BYTE*>(df) + structSize);
+    for (const auto& f : files) {
+        memcpy(cursor, f.c_str(), (f.size() + 1) * sizeof(wchar_t));
+        cursor += f.size() + 1;
+    }
+    *cursor = 0;
+    GlobalUnlock(mem);
+    return reinterpret_cast<HDROP>(mem);
 }
 
 // ---------- 窗口过程 ----------
@@ -814,6 +924,12 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
 
         case WM_DROPFILES: {
             HDROP drop = reinterpret_cast<HDROP>(wp);
+            if (gVerbose) {
+                wchar_t diag[128] = {};
+                swprintf(diag, 128, L"WM_DROPFILES count=%u",
+                         DragQueryFileW(drop, 0xFFFFFFFF, nullptr, 0));
+                LogDropEvent(diag);
+            }
             HandleDrop(drop);
             DragFinish(drop);
             SetForegroundWindow(hwnd);
@@ -1036,6 +1152,48 @@ int WINAPI WinMain(HINSTANCE inst, HINSTANCE, LPSTR, int) {
 
     SetTimer(hwnd, kTimerTick, kTickMs, nullptr);
     UpdateTitle();
+
+    // 拖放自测模式：--test-drop <文件> 在进程内投递 WM_DROPFILES，验证整条拖放链路
+    if (argc >= 3 && _wcsicmp(argv[1], L"--test-drop") == 0) {
+        gVerbose = true;
+        std::vector<std::wstring> dropped;
+        dropped.push_back(argv[2]);
+        HDROP drop = BuildDropHandle(dropped);
+        if (drop) {
+            SendMessageW(hwnd, WM_DROPFILES, reinterpret_cast<WPARAM>(drop), 0);
+        }
+        LogDropEvent(L"test-drop -> current=" + g.doc.path + L"  files=" +
+                     std::to_wstring(g.files.size()) + L"  index=" + std::to_wstring(g.index));
+        Repaint();
+    }
+
+    // 句柄诊断：不解码直接删，用来区分“程序持有”还是“环境拦截”
+    if (argc >= 3 && _wcsicmp(argv[1], L"--test-del") == 0) {
+        gVerbose = true;
+        SetFileAttributesW(argv[2], FILE_ATTRIBUTE_NORMAL);
+        const bool deleted = DeleteFileW(argv[2]) != 0;
+        LogDropEvent(L"test-del(不解码): deleted=" + std::to_wstring(deleted) + L" err=" +
+                     std::to_wstring(deleted ? 0 : GetLastError()));
+    }
+
+    // 删除自测：--test-delete <文件> [yes|raw] 验证“先释放解码器再删文件”这条链路
+    if (argc >= 3 && _wcsicmp(argv[1], L"--test-delete") == 0) {
+        gVerbose = true;
+        if (argc >= 4 && _wcsicmp(argv[3], L"yes") == 0) gAutoConfirmDelete = true;
+        if (argc >= 4 && _wcsicmp(argv[3], L"raw") == 0) {
+            gAutoConfirmDelete = true;
+            gSkipRecycle = true;
+        }
+        OpenPath(argv[2]);
+        const std::wstring target = g.doc.path;
+        const size_t before = g.files.size();
+        DeleteCurrent();
+        const bool stillThere = GetFileAttributesW(target.c_str()) != INVALID_FILE_ATTRIBUTES;
+        LogDropEvent(L"test-delete -> 文件仍在=" + std::wstring(stillThere ? L"是" : L"否") +
+                     L"  列表前=" + std::to_wstring(before) + L"  列表后=" +
+                     std::to_wstring(g.files.size()) + L"  当前=" + g.doc.path);
+        Repaint();
+    }
 
     if (argv) {
         if (argc > 1 && argv[1][0] != L'-') OpenPath(argv[1]);

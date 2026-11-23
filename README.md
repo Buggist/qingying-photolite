@@ -78,14 +78,33 @@ bin\PhotoLite.exe --selftest tests\images\big.jpg tests\out\big.png 1100 760
 bin\PhotoLite.exe --bench tests\images\big.jpg tests\out\bench.txt
 ```
 
+另有三个内部测试开关（会往 exe 同目录写 `photolite-drop.log`，正常使用不会写）：
+
+```bat
+:: 在进程内投递 WM_DROPFILES，验证拖放链路
+bin\PhotoLite.exe --test-drop 图片路径
+
+:: 验证“先释放解码器再删文件”的链路；raw = 直接永久删除（跳过回收站尝试）
+bin\PhotoLite.exe --test-delete 图片路径 raw
+
+:: 不解码直接删，用于区分“程序持有句柄”还是“外部软件拦截”
+bin\PhotoLite.exe --test-del 图片路径
+```
+
 ## 已知限制
 
-- **GIF 只显示第一帧**，不做动画
-- **多页 TIFF 只显示第一页**
+- **以管理员身份运行时无法使用回收站**（Windows 的既定限制）。此时按 `Delete` 会说明原因并询问是否永久删除（默认“否”）。
+- GIF 只显示第一帧，**不做动画**；多页 TIFF 只显示第一页
 - 不支持 WMF/EMF（Windows 元文件），原版支持
 - HEIC/AVIF 取决于系统是否装了对应 WIC 解码扩展
 - EXIF 方向中带镜像的两种（5/7）只按旋转处理，不做翻转
 - 尚未接管系统文件关联（当前是绿色版，可后续加开关）
+
+## 排障
+
+删除文件提示“删除失败，文件可能正被其它程序占用”时，先看是不是**安全软件**在拦：
+火绒、360 等 HIPS 会按程序路径/文件名拦截删除。把 exe 换个位置或加白名单即可。
+用 `--test-del` 可以快速判断：如果“不解码直接删”也失败，那就是外部拦截，不是程序问题。
 
 ## 目录
 
