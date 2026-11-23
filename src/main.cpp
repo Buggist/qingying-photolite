@@ -889,6 +889,20 @@ void OnPaint() {
     }
     g.renderer.DrawToolBar(g.ui, g.layout);
 
+    // 客户端内描边：让窗口看起来和标题栏同色（系统边框由 DWM 绘制，Win10 改不了颜色；
+    // 照片查看器是自绘外壳才做到整窗一色，这里退一步在自己的画布边缘描一圈等价的边）。
+    if (!g.fullscreen && !g.slideshow) {
+        const RECT rc = ClientRect();
+        const float s = (g.dpi > 0) ? static_cast<float>(g.dpi) / 96.0f : 1.0f;
+        const float t = std::max(1.0f, std::round(s));   // 100% 1px、150% 2px
+        const float w = static_cast<float>(rc.right);
+        const float h = static_cast<float>(rc.bottom);
+        g.renderer.FillRectF(D2D1::RectF(0.0f, 0.0f, w, t), g.rowColor);            // 上
+        g.renderer.FillRectF(D2D1::RectF(0.0f, h - t, w, h), g.rowColor);           // 下
+        g.renderer.FillRectF(D2D1::RectF(0.0f, 0.0f, t, h), g.rowColor);            // 左
+        g.renderer.FillRectF(D2D1::RectF(w - t, 0.0f, w, h), g.rowColor);           // 右
+    }
+
     const HRESULT hr = g.renderer.End();
     EndPaint(g.hwnd, &ps);
 
