@@ -27,6 +27,8 @@ const UINT kTickMs = 70;
 const int kSlideMs = 4000;
 const ULONGLONG kTooltipDelayMs = 550;   // 悬停多久出提示
 
+// 缩放下限由 ZoomFloor() 给出（= 适应窗口的比例，小图则是 100%）。
+// kMinScale 只是画布尺寸还没算出来时的兜底，正常路径走不到它。
 const float kMinScale = 0.02f;
 const float kMaxScale = 32.0f;
 
@@ -268,16 +270,38 @@ void MarkViewChanged() {
     Repaint();
 }
 
-void LayoutFit() {
-    if (!HasImage()) return;
+// "适应窗口"的比例：小图不放大（上限 100%），画布还没布局好时返回 0。
+// 它是三个地方的唯一来源——适应窗口、缩放下限、双击切换的判断。
+float FitScale() {
+    if (!HasImage()) return 0.0f;
     const float cw = CanvasW();
     const float ch = CanvasH();
     const float iw = EffectiveW();
     const float ih = EffectiveH();
-    if (cw <= 0.0f || ch <= 0.0f || iw <= 0.0f || ih <= 0.0f) return;
-
+    if (cw <= 0.0f || ch <= 0.0f || iw <= 0.0f || ih <= 0.0f) return 0.0f;
     float s = std::min(cw / iw, ch / ih);
     if (s > 1.0f) s = 1.0f;   // 小图不放大，和原版一致
+    return s;
+}
+
+// 缩放下限 = 适应窗口的比例（追平照片查看器的手感）。
+// 图片缩到"刚好铺满画布"之后，再缩小不会多看到任何内容，只会把它变成画布中央
+// 一小块——信息量为零，却让"闭眼甩滚轮"变成"得盯着看"。给一个确定的止动点，
+// 由应用兜底，比让用户自己判断何时停手更舒服。
+// 小图的下限因此是 100%：它本来就不该被放大，也不该被压成看不清的缩略图。
+float ZoomFloor() {
+    const float s = FitScale();
+    return s > 0.0f ? s : kMinScale;   // 画布尺寸还没算出来时退回硬地板
+}
+
+void LayoutFit() {
+    const float s = FitScale();
+    if (s <= 0.0f) return;
+    const float cw = CanvasW();
+    const float ch = CanvasH();
+    const float iw = EffectiveW();
+    const float ih = EffectiveH();
+
     g.view.scale = s;
     g.view.tx = CanvasLeft() + (cw - iw * s) * 0.5f;
     g.view.ty = CanvasTop() + (ch - ih * s) * 0.5f;
@@ -288,10 +312,13 @@ void LayoutFit() {
 void ZoomAt(float mx, float my, float factor) {
     if (!HasImage()) return;
     const float oldS = g.view.scale;
+    const float floorS = ZoomFloor();
     float ns = oldS * factor;
-    if (ns < kMinScale) ns = kMinScale;
     if (ns > kMaxScale) ns = kMaxScale;
-    if (std::fabs(ns - oldS) < 1e-6f) return;
+    // 缩到下限就静默停住（照片查看器也是静默的，撞到底不该有提示音）
+    const bool atFloor = ns <= floorS + 1e-6f;
+    if (atFloor) ns = floorS;
+    if (std::fabs(ns - oldS) < 1e-6f) return;   // 已经在下限上：原样返回，不重排
 
     const float ix = (mx - g.view.tx) / oldS;
     const float iy = (my - g.view.ty) / oldS;
@@ -299,7 +326,8 @@ void ZoomAt(float mx, float my, float factor) {
     g.view.scale = ns;
     g.view.tx = mx - ix * ns;
     g.view.ty = my - iy * ns;
-    g.view.fitMode = false;
+    // 停在下限时语义上就是"适应窗口"：之后窗口再变，它也继续跟着适配
+    g.view.fitMode = atFloor;
     ClampView();
     MarkViewChanged();
 }
@@ -311,12 +339,15 @@ void ZoomCenter(float factor) {
 void SetZoomAbsolute(float scale) {
     if (!HasImage()) return;
     if (scale <= 0.0f) return;
+    const float floorS = ZoomFloor();
+    if (scale < floorS) scale = floorS;   // 所有缩放入口共用同一条下限
+    if (scale > kMaxScale) scale = kMaxScale;
     const float cx = CanvasLeft() + CanvasW() * 0.5f;
     const float cy = CanvasTop() + CanvasH() * 0.5f;
     const float oldS = g.view.scale;
     const float ix = (cx - g.view.tx) / oldS;
     const float iy = (cy - g.view.ty) / oldS;
-    g.view.scale = std::min(kMaxScale, std::max(kMinScale, scale));
+    g.view.scale = scale;
     g.view.tx = cx - ix * g.view.scale;
     g.view.ty = cy - iy * g.view.scale;
     g.view.fitMode = false;
