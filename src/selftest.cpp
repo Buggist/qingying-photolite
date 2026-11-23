@@ -282,7 +282,8 @@ int RunUiTest(const std::wstring& imagePath, const std::wstring& outPath, int ca
 
     UiLayout layout = ComputeLayout(canvasW, canvasH, s, fullscreen, false,
                                     renderer.MeasureText(L"文件(F)", UiFont::Menu),
-                                    renderer.MeasureText(L"打开(O)", UiFont::Menu));
+                                    renderer.MeasureText(L"打开(O)", UiFont::Menu),
+                                    renderer.MeasureText(L"设置(S)", UiFont::Menu));
 
     UiCheck chk;
     if (!fullscreen) {

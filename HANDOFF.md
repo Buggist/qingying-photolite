@@ -270,6 +270,23 @@ bin\PhotoLite.exe --test-dpi 144 tests\images\big.jpg
 比较画布区域的 MD5——改之前两张一定不同（晚的那张变清晰），改之后**必须完全一致**。
 实测放大 1 步 / 连放 3 步 / 连缩 5 步，三组全部一致。
 
+## 设置菜单与抗锯齿（2026-11-24）
+
+- 顶部菜单条现在是「文件(F) / 打开(O) / 设置(S)」+ 右端 `?`；`HitTestMenuBar` 返回 0/1/2/3。
+- `设置 → 抗锯齿`（勾选项）：开＝`LINEAR` 平滑缩放；关＝`NEAREST_NEIGHBOR` 且**强制用 0 级全分辨率**
+  （放大看像素时最利落，不经过金字塔）。开关写进 `PhotoLite.ini` 的 `[view] antialias=1/0`。
+  代码：`Renderer::SetAntialias()` / `PickLevel()` 里 `if (!antialias_) return 0;`。
+
+## 窗口边框配色（未完成）
+
+目标：外框和标题栏同色（原生照片查看器是深青），白色边框在深色标题栏下很抢眼。
+当前实现：`WM_NCPAINT` 里 `DefWindowProcW` 之后用 `PaintWindowFrame()` 写 `g.rowColor` 填左/右/下三条边。
+
+**实测不生效**（Win10 1809）：截窗口后取边框像素仍是 `#D8E0EB`（系统浅色框），说明 DWM 会覆盖应用在
+非客户区的绘制。Win10 没有 `DWMWA_BORDER_COLOR`（那是 Win11 22000+ 的 API）。要真正做到只能二选一：
+① 自己画整个标题栏与边框（去掉 `WS_CAPTION`，自行实现最小化/最大化/关闭、拖动、贴边），工作量大；
+② 给窗口开深色模式（`DWMWA_USE_IMMERSIVE_DARK_MODE`），边框会变成深灰而不是强调色。
+
 ## 性能：两条"卡 UI"的路径（2026-11-23 重构）
 
 ### 1. 屏幕取色（已删除）

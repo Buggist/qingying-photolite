@@ -39,6 +39,7 @@ enum : UINT {
     kCmdExit,
     kCmdOpenPaint,
     kCmdOpenWith,
+    kCmdToggleAA,
     kCmdHelp,
 };
 
@@ -89,9 +90,13 @@ struct App {
     UINT menuMetricsDpi = 0;   // 菜单文字宽度按 DPI 缓存，避免拖动窗口时反复测量
     float menuFileW = 0.0f;
     float menuOpenW = 0.0f;
+    float menuSettingsW = 0.0f;
+    bool antialias = true;     // 设置 → 抗锯齿（写进 ini）
 };
 
 App g;
+
+void SavePrefs();   // 定义在 ini 段落（窗口状态附近）
 
 // 测试用：跳过“无法回收站，是否永久删除”的确认框
 bool gAutoConfirmDelete = false;
@@ -168,12 +173,17 @@ float CanvasTop() { return static_cast<float>(CanvasRect().top); }
 
 // 菜单文字宽度只在 DPI 变化后重新测量；窗口拖动时 WM_SIZE 会高频触发，不能每次都建文本布局
 void RefreshMenuMetrics() {
-    if (g.menuMetricsDpi == g.dpi && g.menuFileW > 0.0f && g.menuOpenW > 0.0f) return;
+    if (g.menuMetricsDpi == g.dpi && g.menuFileW > 0.0f && g.menuOpenW > 0.0f &&
+        g.menuSettingsW > 0.0f) {
+        return;
+    }
     const float fileW = g.renderer.MeasureText(L"文件(F)", UiFont::Menu);
     const float openW = g.renderer.MeasureText(L"打开(O)", UiFont::Menu);
-    if (fileW <= 0.0f || openW <= 0.0f) return;   // 渲染层尚未就绪
+    const float settingsW = g.renderer.MeasureText(L"设置(S)", UiFont::Menu);
+    if (fileW <= 0.0f || openW <= 0.0f || settingsW <= 0.0f) return;   // 渲染层尚未就绪
     g.menuFileW = fileW;
     g.menuOpenW = openW;
+    g.menuSettingsW = settingsW;
     g.menuMetricsDpi = g.dpi;
 }
 
@@ -182,7 +192,7 @@ void UpdateLayout() {
     const float s = (g.dpi > 0) ? static_cast<float>(g.dpi) / 96.0f : 1.0f;
     RefreshMenuMetrics();
     g.layout = ComputeLayout(rc.right - rc.left, rc.bottom - rc.top, s, g.fullscreen, g.slideshow,
-                             g.menuFileW, g.menuOpenW);
+                             g.menuFileW, g.menuOpenW, g.menuSettingsW);
 }
 
 // 布局快照：测试模式下把关键几何打成一行，用来对比 DPI 切换前后的变化
@@ -1046,8 +1056,7 @@ void ShowHelpDialog() {
                 L"轻影 帮助", MB_ICONINFORMATION | MB_OK);
 }
 
-UINT ShowPopupMenu(int which) {
-    HMENU menu = CreatePopupMenu();
+UINT ShowPopupMenu(int which) {    HMENU menu = CreatePopupMenu();
     if (!menu) return 0;
 
     if (which == 0) {
@@ -1061,6 +1070,11 @@ UINT ShowPopupMenu(int which) {
                     L"用画图编辑");
         AppendMenuW(menu, MF_STRING | (HasImage() ? MF_ENABLED : MF_GRAYED), kCmdOpenWith,
                     L"打开方式...");
+    } else if (which == 2) {
+        AppendMenuW(menu, MF_STRING | (g.antialias ? MF_CHECKED : MF_UNCHECKED), kCmdToggleAA,
+                    L"抗锯齿(A)\t平滑缩放");
+        AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+        AppendMenuW(menu, MF_STRING | MF_GRAYED, 0, L"（关掉后放大看像素更利落）");
     } else {
         AppendMenuW(menu, MF_STRING, kCmdHelp, L"帮助(H)");
     }
@@ -1071,6 +1085,9 @@ UINT ShowPopupMenu(int which) {
         pt.y = g.layout.menuBar.bottom;
     } else if (which == 1) {
         pt.x = static_cast<LONG>(g.layout.openItem.left);
+        pt.y = g.layout.menuBar.bottom;
+    } else if (which == 2) {
+        pt.x = static_cast<LONG>(g.layout.settingsItem.left);
         pt.y = g.layout.menuBar.bottom;
     } else {
         pt.x = static_cast<LONG>(g.layout.helpBtn.left);
@@ -1098,6 +1115,12 @@ void HandleMenuCommand(UINT cmd) {
         case kCmdExit: PostMessageW(g.hwnd, WM_CLOSE, 0, 0); break;
         case kCmdOpenPaint: OpenCurrentWith(L"mspaint.exe", false); break;
         case kCmdOpenWith: OpenCurrentWith(nullptr, true); break;
+        case kCmdToggleAA:
+            g.antialias = !g.antialias;
+            g.renderer.SetAntialias(g.antialias);
+            SavePrefs();
+            Repaint();
+            break;
         case kCmdHelp: ShowHelpDialog(); break;
         default: break;
     }
@@ -1162,12 +1185,27 @@ std::wstring ConfigPath() {
     return path;
 }
 
-int ReadIniInt(const wchar_t* key, int fallback) {
+int ReadIniIntIn(const wchar_t* section, const wchar_t* key, int fallback) {
     wchar_t buf[64] = {};
     const std::wstring ini = ConfigPath();
-    GetPrivateProfileStringW(L"window", key, L"", buf, 64, ini.c_str());
+    GetPrivateProfileStringW(section, key, L"", buf, 64, ini.c_str());
     if (buf[0] == 0) return fallback;
     return _wtoi(buf);
+}
+
+// 视图相关偏好（[view]）：目前只有抗锯齿开关
+void SavePrefs() {
+    const std::wstring ini = ConfigPath();
+    WritePrivateProfileStringW(L"view", L"antialias", g.antialias ? L"1" : L"0", ini.c_str());
+}
+
+void LoadPrefs() {
+    g.antialias = ReadIniIntIn(L"view", L"antialias", 1) != 0;
+    g.renderer.SetAntialias(g.antialias);
+}
+
+int ReadIniInt(const wchar_t* key, int fallback) {
+    return ReadIniIntIn(L"window", key, fallback);
 }
 
 void SaveWindowState() {
@@ -1215,6 +1253,52 @@ void LoadWindowState(int& x, int& y, int& w, int& h, bool& maximized) {
 
 // ---------- 窗口过程 ----------
 
+// 自绘非客户区边框：让窗口外框跟随标题栏配色。
+// 系统在 Win10 上只会给白色/灰色边框，而原生照片查看器的外框和标题栏同色（深青），
+// 白色边框在深色标题栏下很抢眼，所以左/右/下三条边我们自己填成标题栏颜色。
+void PaintWindowFrame(HWND hwnd) {
+    if (!hwnd) return;
+
+    RECT wr{};
+    RECT cr{};
+    POINT tl{0, 0};
+    if (!GetWindowRect(hwnd, &wr) || !GetClientRect(hwnd, &cr)) return;
+    ClientToScreen(hwnd, &tl);
+
+    const int left = tl.x - wr.left;
+    const int top = tl.y - wr.top;
+    const int right = wr.right - (tl.x + cr.right);
+    const int bottom = wr.bottom - (tl.y + cr.bottom);
+    if (left <= 0 && right <= 0 && bottom <= 0) return;
+
+    const D2D1_COLOR_F c = g.rowColor;
+    const COLORREF rgb =
+        RGB(static_cast<int>(c.r * 255.0f + 0.5f), static_cast<int>(c.g * 255.0f + 0.5f),
+            static_cast<int>(c.b * 255.0f + 0.5f));
+
+    HDC dc = GetWindowDC(hwnd);
+    if (!dc) return;
+    HBRUSH brush = CreateSolidBrush(rgb);
+    if (brush) {
+        const int w = wr.right - wr.left;
+        const int h = wr.bottom - wr.top;
+        RECT rl{0, 0, left, h};              // 左
+        RECT rr{w - right, 0, w, h};         // 右
+        RECT rb{0, h - bottom, w, h};        // 下（顶部留给标题栏，由系统绘制）
+        FillRect(dc, &rl, brush);
+        FillRect(dc, &rr, brush);
+        FillRect(dc, &rb, brush);
+        (void)top;
+        DeleteObject(brush);
+    }
+    ReleaseDC(hwnd, dc);
+}
+
+// 标题栏配色变了：客户区重画之外，边框也要重画
+void RepaintFrame() {
+    if (g.hwnd) RedrawWindow(g.hwnd, nullptr, nullptr, RDW_FRAME | RDW_INVALIDATE);
+}
+
 LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     switch (msg) {
         case WM_CREATE:
@@ -1228,11 +1312,19 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             g.dpi = GetDpiForWindow(hwnd);
             return 0;
 
-        // 焦点或主题变化 → 重新取标题栏颜色（底栏要跟着变）
+        // 边框自己画：先让系统铺完底，再用标题栏颜色覆盖左/右/下三条边
+        case WM_NCPAINT: {
+            const LRESULT result = DefWindowProcW(hwnd, msg, wp, lp);
+            PaintWindowFrame(hwnd);
+            return result;
+        }
+
+        // 焦点或主题变化 → 重新取标题栏颜色（底栏和窗口边框都要跟着变）
         case WM_ACTIVATE:
         case WM_NCACTIVATE:
             // 先按系统配色公式立刻定色（0 延迟），350ms 后再采样校正一次
             g.rowColor = g.theme.CaptionColor(wp != 0);
+            RepaintFrame();
             Repaint();
             break;
 
@@ -1241,6 +1333,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         case 0x0320:   // WM_DWMCOLORIZATIONCOLORCHANGED
             g.theme.Invalidate();
             g.rowColor = g.theme.CaptionColor(GetForegroundWindow() == hwnd);
+            RepaintFrame();
             Repaint();
             break;
 
@@ -1768,6 +1861,7 @@ int WINAPI WinMain(HINSTANCE inst, HINSTANCE, LPSTR, int) {
 
     UpdateLayout();
     g.rowColor = g.theme.CaptionColor(true);
+    LoadPrefs();
     if (startMaximized) ShowWindow(hwnd, SW_MAXIMIZE);
 
     SetTimer(hwnd, kTimerTick, kTickMs, nullptr);

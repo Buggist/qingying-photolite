@@ -78,6 +78,9 @@ public:
     void DrawToolBar(const UiModel& model, const UiLayout& layout);
 
     void SetUiScale(float scale);
+    // 抗锯齿：开 = 线性插值（平滑缩放）；关 = 最近邻 + 始终用 0 级全分辨率（按像素查看）
+    void SetAntialias(bool on);
+    bool Antialias() const { return antialias_; }
 
 private:
     bool EnsureDevice();
@@ -90,6 +93,7 @@ private:
 
     HWND hwnd_ = nullptr;
     float uiScale_ = 1.0f;
+    bool antialias_ = true;
 
     ComPtr<ID2D1Factory> factory_;
     ComPtr<IDWriteFactory> dwrite_;

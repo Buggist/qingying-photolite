@@ -333,6 +333,10 @@ UINT Renderer::LevelWidth(int level) const {
 }
 
 int Renderer::PickLevel(float needWidth) const {
+    // 关掉抗锯齿时不再用金字塔（否则最近邻采样小图会更毛糙），直接用全分辨率
+    if (!antialias_) {
+        if (baseBitmap_ || baseSrc_) return 0;
+    }
     // 从最低分辨率往高分辨率扫：第一个"宽度仍然够用"的级别就是最省的那一级。
     // 宁可换到更大的图，也绝不放大一张不够分辨率的图——那正是"模糊"的来源。
     for (int k = kMaxMipLevel; k >= 1; --k) {
@@ -392,6 +396,8 @@ void Renderer::Clear(D2D1_COLOR_F color) {
     if (rt_) rt_->Clear(color);
 }
 
+void Renderer::SetAntialias(bool on) { antialias_ = on; }
+
 void Renderer::DrawImage(float scale, float tx, float ty, int rotation) {
     if (!rt_ || scale <= 0.0f) return;
 
@@ -409,7 +415,9 @@ void Renderer::DrawImage(float scale, float tx, float ty, int rotation) {
     const D2D1_MATRIX_3X2_F m = MakeImageTransform(static_cast<float>(bw), static_cast<float>(bh),
                                                    rotation, eff, tx, ty);
     rt_->SetTransform(m);
-    rt_->DrawBitmap(bmp, nullptr, 1.0f, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR);
+    rt_->DrawBitmap(bmp, nullptr, 1.0f,
+                    antialias_ ? D2D1_BITMAP_INTERPOLATION_MODE_LINEAR
+                               : D2D1_BITMAP_INTERPOLATION_MODE_NEAREST_NEIGHBOR);
     rt_->SetTransform(kIdentity);
 }
 
@@ -633,6 +641,8 @@ void Renderer::DrawMenuBar(const UiModel& ui, const UiLayout& layout) {
 
     if (ui.hoverMenu == 0) FillRectF(layout.fileItem, hoverBg);
     if (ui.hoverMenu == 1) FillRectF(layout.openItem, hoverBg);
+    if (ui.hoverMenu == 2) FillRectF(layout.settingsItem, hoverBg);
+    if (ui.hoverMenu == 3) FillRoundRectF(layout.helpBtn, 3.0f * s, hoverBg);
 
     DrawUiText(L"文件(F)",
                UiFont::Menu,
@@ -642,8 +652,11 @@ void Renderer::DrawMenuBar(const UiModel& ui, const UiLayout& layout) {
                UiFont::Menu,
                D2D1::RectF(layout.openItem.left + padX, 0.0f, layout.openItem.right, bottom),
                textColor, DWRITE_TEXT_ALIGNMENT_LEADING);
+    DrawUiText(L"设置(S)",
+               UiFont::Menu,
+               D2D1::RectF(layout.settingsItem.left + padX, 0.0f, layout.settingsItem.right, bottom),
+               textColor, DWRITE_TEXT_ALIGNMENT_LEADING);
 
-    if (ui.hoverMenu == 2) FillRoundRectF(layout.helpBtn, 3.0f * s, hoverBg);
     DrawUiText(L"?", UiFont::Menu, layout.helpBtn, Rgba(0.30f, 0.30f, 0.30f, 1.0f),
                DWRITE_TEXT_ALIGNMENT_CENTER);
 }

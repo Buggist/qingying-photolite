@@ -17,7 +17,7 @@ constexpr float kHelpBtnW = 20.0f;
 }  // namespace
 
 UiLayout ComputeLayout(int clientW, int clientH, float scale, bool fullscreen, bool slideshow,
-                       float fileW, float openW) {
+                       float fileW, float openW, float settingsW) {
     UiLayout layout;
     layout.scale = scale > 0.0f ? scale : 1.0f;
 
@@ -38,6 +38,8 @@ UiLayout ComputeLayout(int clientW, int clientH, float scale, bool fullscreen, b
         layout.fileItem = D2D1::RectF(x, 0.0f, x + fileW + padX * 2.0f, menuH);
         x = layout.fileItem.right;
         layout.openItem = D2D1::RectF(x, 0.0f, x + openW + padX * 2.0f, menuH);
+        x = layout.openItem.right;
+        layout.settingsItem = D2D1::RectF(x, 0.0f, x + settingsW + padX * 2.0f, menuH);
 
         const float hb = kHelpBtnW * s;
         const float hx = cw - hb - 8.0f * s;
@@ -101,7 +103,8 @@ int HitTestMenuBar(const UiLayout& layout, int x, int y) {
     const float fx = static_cast<float>(x);
     if (fx >= layout.fileItem.left && fx <= layout.fileItem.right) return 0;
     if (fx >= layout.openItem.left && fx <= layout.openItem.right) return 1;
-    if (fx >= layout.helpBtn.left && fx <= layout.helpBtn.right) return 2;
+    if (fx >= layout.settingsItem.left && fx <= layout.settingsItem.right) return 2;
+    if (fx >= layout.helpBtn.left && fx <= layout.helpBtn.right) return 3;
     return -1;
 }
 

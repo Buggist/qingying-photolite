@@ -47,21 +47,22 @@ struct UiLayout {
 
     D2D1_RECT_F fileItem{};
     D2D1_RECT_F openItem{};
+    D2D1_RECT_F settingsItem{};
     D2D1_RECT_F helpBtn{};
 
     D2D1_RECT_F toolbar{};
     D2D1_RECT_F buttons[static_cast<int>(ToolBtn::Count)]{};
 };
 
-// fileW/openW 是菜单文字实测宽度（由渲染层测量后传入）
+// fileW/openW/settingsW 是菜单文字实测宽度（由渲染层测量后传入）
 // 工具条独占底部一行，不覆盖图片；幻灯片时不占行
 UiLayout ComputeLayout(int clientW, int clientH, float scale, bool fullscreen, bool slideshow,
-                       float fileW, float openW);
+                       float fileW, float openW, float settingsW);
 
 // 返回 ToolBtn 或 -1
 int HitTestToolbar(const UiLayout& layout, int x, int y);
 
-// 返回 0 文件 / 1 打开 / 2 帮助 / -1
+// 返回 0 文件 / 1 打开 / 2 设置 / 3 帮助 / -1
 int HitTestMenuBar(const UiLayout& layout, int x, int y);
 
 // 工具条按钮的中文名（提示用）
