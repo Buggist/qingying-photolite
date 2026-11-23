@@ -41,10 +41,18 @@ enum : UINT {
     kCmdExit,
     kCmdOpenPaint,
     kCmdOpenWith,
-    kCmdAAAuto,      // 设置 → 抗锯齿：三档（自动 / 平滑 / 关闭）
+    kCmdAAAuto,      // 设置 → 抗锯齿：四档（自动 / 平滑 / 关闭 / 原版）
     kCmdAASmooth,
     kCmdAAOff,
+    kCmdAAClassic,
     kCmdHelp,
+    // 右键菜单专用（其余项复用上面的命令）
+    kCmdWallpaper,
+    kCmdShowInFolder,
+    kCmdProperties,
+    kCmdDeleteImage,
+    kCmdRotateCW,
+    kCmdRotateCCW,
 };
 
 struct App {
@@ -95,7 +103,7 @@ struct App {
     float menuFileW = 0.0f;
     float menuOpenW = 0.0f;
     float menuSettingsW = 0.0f;
-    AaMode aaMode = AaMode::Auto;   // 设置 → 抗锯齿（三档，写进 ini）
+    AaMode aaMode = AaMode::Auto;   // 设置 → 抗锯齿（四档，写进 ini）
 };
 
 App g;
@@ -1089,7 +1097,7 @@ void ShowHelpDialog() {
                 L"轻影 帮助", MB_ICONINFORMATION | MB_OK);
 }
 
-// 抗锯齿三档的唯一入口：菜单、启动读配置都走这里，保证"渲染器 / ini / 重绘"三处一致。
+// 抗锯齿四档的唯一入口：菜单、启动读配置都走这里，保证"渲染器 / ini / 重绘"三处一致。
 void ApplyAaMode(AaMode mode, bool save) {
     g.aaMode = mode;
     g.renderer.SetAaMode(mode);
@@ -1097,6 +1105,78 @@ void ApplyAaMode(AaMode mode, bool save) {
     Repaint();
 }
 
+// 旋转只改"显示的朝向"，不写回文件。
+// 原版照片查看器的旋转是直接改文件的（JPEG 会被重写），我们不这么做：看图软件改动原图
+// 是不可逆的副作用，用户想要"转了就存"时再单独做，并且必须带确认。
+void RotateBy(int degrees) {
+    if (!HasImage()) return;
+    g.rotation = (g.rotation + degrees) % 360;
+    if (g.view.fitMode) {
+        LayoutFit();
+    } else {
+        ClampView();
+        MarkViewChanged();
+    }
+    Repaint();
+}
+
+// 删除前问一句。Delete 键与右键菜单共用；工具条上的删除按钮仍是"一键走"（和原版一致）。
+void ConfirmAndDelete() {
+    if (!HasImage()) return;
+    const int answer = MessageBoxW(g.hwnd, L"要把它移到回收站吗？", PL_APP_NAME,
+                                   MB_ICONQUESTION | MB_YESNO | MB_DEFBUTTON2);
+    if (answer == IDYES) DeleteCurrent();
+}
+
+// 设置为桌面背景：改的是系统壁纸设置（和原版调同一个 API），图片文件本身不动。
+void SetAsWallpaper() {
+    if (!HasImage() || g.doc.path.empty()) return;
+    if (!SystemParametersInfoW(SPI_SETDESKWALLPAPER, 0,
+                               const_cast<wchar_t*>(g.doc.path.c_str()),
+                               SPIF_UPDATEINIFILE | SPIF_SENDWININICHANGE)) {
+        MessageBoxW(g.hwnd, L"没能设置桌面背景，系统拒绝了这次修改。", PL_APP_NAME,
+                    MB_ICONWARNING | MB_OK);
+    }
+}
+
+// 打开文件位置：优先用 shell 自己的接口去"打开所在文件夹并选中该文件"。
+// 不用 explorer.exe 命令行：那样在提权运行时新起一个 explorer 实例，实测会崩在启动阶段。
+// 但 shell 的 DDE/COM 通道不接受跨完整性级别的请求，所以提权运行时这里会拿到
+// E_ACCESSDENIED —— 这时退一步只打开所在文件夹，再不行就明确告诉用户是"管理员身份"的限制。
+void ShowInFolder() {
+    if (!HasImage() || g.doc.path.empty()) return;
+
+    PIDLIST_ABSOLUTE pidl = nullptr;
+    if (SUCCEEDED(SHParseDisplayName(g.doc.path.c_str(), nullptr, &pidl, 0, nullptr)) && pidl) {
+        const HRESULT hr = SHOpenFolderAndSelectItems(pidl, 0, nullptr, 0);
+        CoTaskMemFree(pidl);
+        if (SUCCEEDED(hr)) return;
+        if (gVerbose) LogTest(L"ShowInFolder shell denied hr=0x" +
+                              std::to_wstring(static_cast<unsigned long>(hr)));
+    }
+
+    const size_t slash = g.doc.path.find_last_of(L'\\');
+    if (slash != std::wstring::npos) {
+        const std::wstring folder = g.doc.path.substr(0, slash);
+        if (reinterpret_cast<INT_PTR>(
+                ShellExecuteW(g.hwnd, L"explore", folder.c_str(), nullptr, nullptr, SW_SHOWNORMAL)) > 32) {
+            return;
+        }
+    }
+    MessageBoxW(g.hwnd,
+                L"没能打开文件位置。\n\n"
+                L"以管理员身份运行时，系统不允许程序驱动资源管理器窗口；"
+                L"用普通身份打开轻影即可正常定位。",
+                PL_APP_NAME, MB_ICONINFORMATION | MB_OK);
+}
+
+// 属性：调系统自己的文件属性对话框（和原版点"属性"弹出来的是同一个）
+void ShowFileProperties() {
+    if (!HasImage() || g.doc.path.empty()) return;
+    if (!SHObjectProperties(g.hwnd, SHOP_FILEPATH, g.doc.path.c_str(), nullptr)) {
+        MessageBoxW(g.hwnd, L"没能打开文件属性。", PL_APP_NAME, MB_ICONWARNING | MB_OK);
+    }
+}
 UINT ShowPopupMenu(int which) {    HMENU menu = CreatePopupMenu();
     if (!menu) return 0;
 
@@ -1123,9 +1203,10 @@ UINT ShowPopupMenu(int which) {    HMENU menu = CreatePopupMenu();
             const AaItem items[] = {
                 {AaMode::Auto, kCmdAAAuto, L"自动（默认）"},
                 {AaMode::Smooth, kCmdAASmooth, L"平滑"},
-                {AaMode::Off, kCmdAAOff, L"关闭（放大看像素）"},
+                {AaMode::Off, kCmdAAOff, L"关闭（始终看像素）"},
+                {AaMode::Classic, kCmdAAClassic, L"原版（超过 100% 看像素）"},
             };
-            for (int i = 0; i < 3; ++i) {
+            for (int i = 0; i < 4; ++i) {
                 MENUITEMINFOW mi{};
                 mi.cbSize = sizeof(mi);
                 mi.fMask = MIIM_ID | MIIM_STRING | MIIM_FTYPE | MIIM_STATE;
@@ -1186,9 +1267,57 @@ void HandleMenuCommand(UINT cmd) {
         case kCmdAAAuto: ApplyAaMode(AaMode::Auto, true); break;
         case kCmdAASmooth: ApplyAaMode(AaMode::Smooth, true); break;
         case kCmdAAOff: ApplyAaMode(AaMode::Off, true); break;
+        case kCmdAAClassic: ApplyAaMode(AaMode::Classic, true); break;
+        case kCmdWallpaper: SetAsWallpaper(); break;
+        case kCmdShowInFolder: ShowInFolder(); break;
+        case kCmdProperties: ShowFileProperties(); break;
+        case kCmdDeleteImage: ConfirmAndDelete(); break;
+        case kCmdRotateCW: RotateBy(90); break;
+        case kCmdRotateCCW: RotateBy(270); break;
         case kCmdHelp: ShowHelpDialog(); break;
         default: break;
     }
+}
+
+// 右键菜单：逐项对齐照片查看器的上下文菜单（打开方式 / 设为桌面背景 / 打开文件位置 /
+// 旋转 / 复制 / 删除 / 属性）。分组里的分隔线位置也照原版来。
+void ShowContextMenu(int x, int y) {
+    HMENU menu = CreatePopupMenu();
+    if (!menu) return;
+
+    const bool has = HasImage();
+    const UINT enable = has ? MF_ENABLED : MF_GRAYED;
+
+    // 打开方式 ▸（原版这里是系统枚举出来的"推荐程序"列表；我们自己实现同样的入口：
+    // 固定给画图，再给系统的"打开方式"对话框）
+    HMENU openWith = CreatePopupMenu();
+    if (openWith) {
+        AppendMenuW(openWith, MF_STRING | enable, kCmdOpenPaint, L"用画图编辑");
+        AppendMenuW(openWith, MF_STRING | enable, kCmdOpenWith, L"选择其它程序...");
+        AppendMenuW(menu, MF_POPUP | enable, reinterpret_cast<UINT_PTR>(openWith), L"打开方式(H)");
+    }
+    AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+    AppendMenuW(menu, MF_STRING | enable, kCmdWallpaper, L"设置为桌面背景(K)");
+    AppendMenuW(menu, MF_STRING | enable, kCmdShowInFolder, L"打开文件位置(I)");
+    AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+    AppendMenuW(menu, MF_STRING | enable, kCmdRotateCW, L"向右旋转(T)");
+    AppendMenuW(menu, MF_STRING | enable, kCmdRotateCCW, L"向左旋转(L)");
+    AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+    AppendMenuW(menu, MF_STRING | enable, kCmdCopyImage, L"复制(C)");
+    AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+    AppendMenuW(menu, MF_STRING | enable, kCmdDeleteImage, L"删除(D)");
+    AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+    AppendMenuW(menu, MF_STRING | enable, kCmdProperties, L"属性(R)");
+
+    POINT pt{x, y};
+    ClientToScreen(g.hwnd, &pt);
+    g.menuOpen = true;
+    const UINT cmd = TrackPopupMenuEx(menu, TPM_RETURNCMD | TPM_LEFTALIGN | TPM_TOPALIGN | TPM_RIGHTBUTTON,
+                                      pt.x, pt.y, g.hwnd, nullptr);
+    g.menuOpen = false;
+    DestroyMenu(menu);
+    Repaint();
+    if (cmd) HandleMenuCommand(cmd);
 }
 
 void ToggleSlideshow() {
@@ -1223,15 +1352,7 @@ void RunToolButton(int btn) {
             break;
         case ToolBtn::RotCCW:
         case ToolBtn::RotCW:
-            if (HasImage()) {
-                g.rotation = (g.rotation + (btn == static_cast<int>(ToolBtn::RotCW) ? 90 : 270)) % 360;
-                if (g.view.fitMode) {
-                    LayoutFit();
-                } else {
-                    ClampView();
-                    MarkViewChanged();
-                }
-            }
+            RotateBy(btn == static_cast<int>(ToolBtn::RotCW) ? 90 : 270);
             break;
         case ToolBtn::Delete: DeleteCurrent(); break;
         default: break;
@@ -1263,6 +1384,7 @@ const wchar_t* AaModeToIni(AaMode mode) {
     switch (mode) {
         case AaMode::Smooth: return L"smooth";
         case AaMode::Off: return L"off";
+        case AaMode::Classic: return L"classic";
         default: return L"auto";
     }
 }
@@ -1272,6 +1394,7 @@ const wchar_t* AaModeToIni(AaMode mode) {
 AaMode AaModeFromIni(const wchar_t* value) {
     if (wcscmp(value, L"smooth") == 0) return AaMode::Smooth;
     if (wcscmp(value, L"off") == 0) return AaMode::Off;
+    if (wcscmp(value, L"classic") == 0) return AaMode::Classic;
     return AaMode::Auto;
 }
 
@@ -1612,6 +1735,26 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             return 0;
         }
 
+        case WM_CONTEXTMENU: {
+            if (g.menuOpen) return 0;
+            int x = GET_X_LPARAM(lp);
+            int y = GET_Y_LPARAM(lp);
+            if (x == -1 && y == -1) {
+                // 键盘唤出（菜单键 / Shift+F10）：菜单从画布中心弹出
+                x = static_cast<int>(CanvasLeft() + CanvasW() * 0.5f);
+                y = static_cast<int>(CanvasTop() + CanvasH() * 0.5f);
+            } else {
+                POINT pt{x, y};
+                ScreenToClient(hwnd, &pt);
+                x = pt.x;
+                y = pt.y;
+                // 在菜单条/工具条上右键不弹：那是外壳，和原版一样只对图片区响应
+                if (HitTestMenuBar(g.layout, x, y) >= 0 || HitTestToolbar(g.layout, x, y) >= 0) return 0;
+            }
+            ShowContextMenu(x, y);
+            return 0;
+        }
+
         case WM_SETCURSOR:
             if (LOWORD(lp) == HTCLIENT) {
                 POINT pt;
@@ -1701,15 +1844,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                     return 0;
 
                 case 'R':
-                    if (HasImage()) {
-                        g.rotation = (g.rotation + (shift ? 270 : 90)) % 360;
-                        if (g.view.fitMode) {
-                            LayoutFit();
-                        } else {
-                            ClampView();
-                            MarkViewChanged();
-                        }
-                    }
+                    RotateBy(shift ? 270 : 90);
                     return 0;
 
                 case VK_F2:
@@ -1721,9 +1856,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                         if (ctrl) {
                             DeleteCurrent();
                         } else {
-                            const int answer = MessageBoxW(g.hwnd, L"要把它移到回收站吗？", PL_APP_NAME,
-                                                           MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2);
-                            if (answer == IDYES) DeleteCurrent();
+                            ConfirmAndDelete();
                         }
                     }
                     return 0;

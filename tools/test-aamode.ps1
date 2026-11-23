@@ -26,14 +26,39 @@ $tmp = Join-Path $env:TEMP 'photolite-aatest'
 New-Item -ItemType Directory -Force -Path $tmp | Out-Null
 
 # test image: left half pure white, right half pure black -> one hard vertical edge
+function New-EdgeImage([string]$path, [int]$w, [int]$h) {
+    $bmp = New-Object System.Drawing.Bitmap($w, $h)
+    $g = [System.Drawing.Graphics]::FromImage($bmp)
+    $g.Clear([System.Drawing.Color]::White)
+    $black = New-Object System.Drawing.SolidBrush([System.Drawing.Color]::Black)
+    $g.FillRectangle($black, [int]($w / 2), 0, [int]($w / 2), $h)
+    $g.Dispose(); $black.Dispose()
+    $bmp.Save($path, [System.Drawing.Imaging.ImageFormat]::Png); $bmp.Dispose()
+}
+
 $imgPath = Join-Path $tmp 'edge.png'
-$bmp = New-Object System.Drawing.Bitmap(400, 300)
+New-EdgeImage $imgPath 400 300
+# big image for the "below 100%" side: at fit scale classic mode must still be smooth
+$bigPath = Join-Path $tmp 'edge-big.png'
+New-EdgeImage $bigPath 3600 2400
+
+# 1px checkerboard: the robust probe for the *shrink* side.
+# bilinear averages the 2x2 neighbourhood -> almost uniform mid grey;
+# nearest neighbour keeps pure black/white noise.
+$checkerPath = Join-Path $tmp 'checker.png'
+$small = New-Object System.Drawing.Bitmap(2, 2)
+$small.SetPixel(0, 0, [System.Drawing.Color]::Black)
+$small.SetPixel(1, 0, [System.Drawing.Color]::White)
+$small.SetPixel(0, 1, [System.Drawing.Color]::White)
+$small.SetPixel(1, 1, [System.Drawing.Color]::Black)
+$bmp = New-Object System.Drawing.Bitmap(3000, 2400)
 $g = [System.Drawing.Graphics]::FromImage($bmp)
-$g.Clear([System.Drawing.Color]::White)
-$black = New-Object System.Drawing.SolidBrush([System.Drawing.Color]::Black)
-$g.FillRectangle($black, 200, 0, 200, 300)
-$g.Dispose(); $black.Dispose()
-$bmp.Save($imgPath, [System.Drawing.Imaging.ImageFormat]::Png); $bmp.Dispose()
+$g.SmoothingMode = [System.Drawing.Drawing2D.SmoothingMode]::None
+$g.InterpolationMode = [System.Drawing.Drawing2D.InterpolationMode]::NearestNeighbor
+$tex = New-Object System.Drawing.TextureBrush($small, [System.Drawing.Drawing2D.WrapMode]::Tile)
+$g.FillRectangle($tex, 0, 0, 3000, 2400)
+$g.Dispose(); $tex.Dispose(); $small.Dispose()
+$bmp.Save($checkerPath, [System.Drawing.Imaging.ImageFormat]::Png); $bmp.Dispose()
 
 $WM_CLOSE = 0x0010; $WM_KEYDOWN = 0x0100; $WM_KEYUP = 0x0101; $WM_MOUSEWHEEL = 0x020A
 
@@ -49,8 +74,9 @@ function Set-IniMode([string]$mode) {
     [IO.File]::WriteAllLines($ini, $out, (New-Object Text.UTF8Encoding($false)))
 }
 
-function Start-Shot() {
-    $p = Start-Process -FilePath $exe -ArgumentList "`"$imgPath`"" -PassThru
+function Start-Shot([string]$image) {
+    if (-not $image) { $image = $imgPath }
+    $p = Start-Process -FilePath $exe -ArgumentList "`"$image`"" -PassThru
     for ($i = 0; $i -lt 100; $i++) {
         Start-Sleep -Milliseconds 100
         $p.Refresh()
@@ -75,13 +101,14 @@ function Send-Key($p, [int]$vk) {
     Start-Sleep -Milliseconds 250
 }
 
-function Send-WheelUp($p, [int]$n) {
+function Send-Wheel($p, [int]$n) {
     $r = New-Object AaW+RECT
     [void][AaW]::GetWindowRect($p.MainWindowHandle, [ref]$r)
     $cx = [int](($r.left + $r.right) / 2); $cy = [int](($r.top + $r.bottom) / 2)
     $lp = [IntPtr]::new(([int64]$cy -shl 16) -bor [int64]$cx)
-    $wp = [IntPtr]::new([int64]120 -shl 16)
-    for ($i = 0; $i -lt $n; $i++) {
+    $d = if ($n -lt 0) { -120 } else { 120 }
+    $wp = [IntPtr]::new([int64]$d -shl 16)
+    for ($i = 0; $i -lt [Math]::Abs($n); $i++) {
         [void][AaW]::PostMessage($p.MainWindowHandle, $WM_MOUSEWHEEL, $wp, $lp)
         Start-Sleep -Milliseconds 45
     }
@@ -142,11 +169,56 @@ function Count-Ramp([string]$png) {
     return $count
 }
 
-function Run-Case([string]$mode, [int]$notches, [string]$label) {
+# fraction of canvas pixels that are mid grey (60..200, near-neutral).
+# On a 1px checkerboard: bilinear -> almost all pixels grey, nearest -> black/white only.
+function Count-GrayFraction([string]$png) {
+    $b = New-Object System.Drawing.Bitmap($png)
+    $rect = New-Object System.Drawing.Rectangle(0, 0, $b.Width, $b.Height)
+    $data = $b.LockBits($rect, [System.Drawing.Imaging.ImageLockMode]::ReadOnly,
+                        [System.Drawing.Imaging.PixelFormat]::Format32bppArgb)
+    $bytes = New-Object byte[] ($data.Stride * $b.Height)
+    [System.Runtime.InteropServices.Marshal]::Copy($data.Scan0, $bytes, 0, $bytes.Length)
+    $b.UnlockBits($data)
+    $stride = $data.Stride
+    $grey = 0; $total = 0
+    for ($y = 40; $y -lt $b.Height - 140; $y += 3) {
+        $row = $y * $stride
+        for ($x = 20; $x -lt $b.Width - 20; $x += 2) {
+            $i = $row + $x * 4
+            $bl = $bytes[$i]; $gr = $bytes[$i + 1]; $rd = $bytes[$i + 2]
+            $mx = [Math]::Max($rd, [Math]::Max($gr, $bl))
+            $mn = [Math]::Min($rd, [Math]::Min($gr, $bl))
+            $total++
+            if (($mx - $mn) -le 10 -and $rd -ge 60 -and $rd -le 200) { $grey++ }
+        }
+    }
+    $b.Dispose()
+    if ($total -eq 0) { return 0.0 }
+    return [double]$grey / [double]$total
+}
+
+function Run-Checker([string]$mode, [string]$label) {
     Set-IniMode $mode
-    $p = Start-Shot
-    Send-Key $p 0x31          # '1' -> 100%
-    if ($notches -gt 0) { Send-WheelUp $p $notches }
+    $p = Start-Shot $checkerPath
+    Send-Key $p 0x31                 # 100%
+    Send-Wheel $p -1                 # 85% (shrink side)
+    $pct = Get-Pct $p
+    $png = Join-Path $tmp ("{0}.png" -f $label)
+    Save-Shot $p $png
+    [void][AaW]::PostMessage($p.MainWindowHandle, $WM_CLOSE, [IntPtr]::Zero, [IntPtr]::Zero)
+    $p.WaitForExit(4000) | Out-Null
+    Start-Sleep -Milliseconds 200
+    $frac = Count-GrayFraction $png
+    $kind = if ($frac -gt 0.6) { 'smooth' } else { 'nearest' }
+    Write-Host ("{0,-18} ini={1,-7} pct={2,-4} greyFrac={3:F3} -> {4}" -f $label, $mode, $pct, $frac, $kind)
+    return [pscustomobject]@{ Label = $label; Mode = $mode; Pct = $pct; Ramp = $frac; Kind = $kind }
+}
+
+function Run-Case([string]$mode, [int]$notches, [string]$label, [switch]$fit, [string]$image) {
+    Set-IniMode $mode
+    $p = Start-Shot $image
+    if ($fit) { Send-Key $p 0x30 } else { Send-Key $p 0x31 }   # '0' fit / '1' actual size
+    if ($notches -ne 0) { Send-Wheel $p $notches }
     $pct = Get-Pct $p
     $png = Join-Path $tmp ("{0}.png" -f $label)
     Save-Shot $p $png
@@ -167,6 +239,13 @@ $results += Run-Case 'smooth' 2 'smooth-139'
 $results += Run-Case 'off' 2 'off-139'
 $results += Run-Case 'off' 5 'off-229'
 $results += Run-Case '' 2 'default-139'      # no [view] value -> must fall back to auto
+# classic = original viewer style: smooth up to 100%, hard off above that
+$results += Run-Checker 'classic' 'classic-85c'          # shrink side via checkerboard
+$results += Run-Case 'classic' 2 'classic-139'
+$results += Run-Case 'classic' 5 'classic-229'
+$results += Run-Checker 'auto' 'auto-85c'
+$results += Run-Checker 'off' 'off-85c'                   # control: the probe must be able to say 'nearest'
+$results += Run-Checker 'smooth' 'smooth-85c'
 
 # restore a sane ini for real use
 Set-IniMode 'auto'
@@ -184,5 +263,11 @@ Expect 'smooth-229' 'smooth'
 Expect 'off-139' 'nearest'
 Expect 'off-229' 'nearest'
 Expect 'default-139' 'smooth'
+Expect 'classic-85c' 'smooth'      # below 100% must stay smooth
+Expect 'classic-139' 'nearest'     # above 100% must switch off
+Expect 'classic-229' 'nearest'
+Expect 'auto-85c' 'smooth'
+Expect 'off-85c' 'nearest'       # control
+Expect 'smooth-85c' 'smooth'
 
 if ($fail -eq 0) { Write-Host 'RESULT=ok' } else { Write-Host "RESULT=fail($fail)"; exit 1 }

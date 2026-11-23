@@ -402,7 +402,9 @@ bool Renderer::SmoothAtScale(float scale) const {
     switch (aaMode_) {
         case AaMode::Smooth: return true;
         case AaMode::Off: return false;
-        default: return scale < kAaAutoPixelFromScale;   // Auto
+        case AaMode::Classic: return scale <= kAaClassicPixelFromScale;
+        case AaMode::Auto:
+        default: return scale < kAaAutoPixelFromScale;
     }
 }
 

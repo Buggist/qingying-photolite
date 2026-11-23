@@ -26,16 +26,20 @@ D2D1_COLOR_F AppBackgroundColor();
 
 enum class UiFont { Menu, Tip, Hint };
 
-// 缩放采样策略（对应 设置 → 抗锯齿 的三档）
-//   Auto   = 自适应：缩小时线性插值，放大到"看清像素"的倍数后切最近邻
-//   Smooth = 永远线性插值（照片看起来最顺滑）
-//   Off    = 永远最近邻，且强制 0 级全分辨率（按像素查看）
-enum class AaMode { Auto = 0, Smooth = 1, Off = 2 };
+// 缩放采样策略（对应 设置 → 抗锯齿 的四档）
+//   Auto    = 自适应：缩小时线性插值，放大到"看清像素"的倍数后切最近邻
+//   Smooth  = 永远线性插值（照片看起来最顺滑）
+//   Off     = 永远最近邻，且强制 0 级全分辨率（按像素查看）
+//   Classic = 仿原版照片查看器：不超过 100% 用线性插值，超过 100% 立刻关掉
+enum class AaMode { Auto = 0, Smooth = 1, Off = 2, Classic = 3 };
 
 // 自动档从哪个显示倍数起改用最近邻。一个源像素已经占据 2×2 屏幕像素之后，
 // 双线性只会把每个像素抹成一片模糊过渡，反而不利于看清细节；
 // 低于这个倍数时最近邻又会出现明显锯齿。所以 2.0 是"两种插值的分界点"。
 inline constexpr float kAaAutoPixelFromScale = 2.0f;
+
+// 原版档的分界：实测照片查看器在 100% 以上就关掉平滑（等于把插值阈值放到 1.0）
+inline constexpr float kAaClassicPixelFromScale = 1.0f;
 
 class Renderer {
 public:
