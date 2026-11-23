@@ -159,3 +159,33 @@
 2. 350ms 后再采样校正一次，但**只在误差 < 0.25 时采纳**，防止采到动画中间色把正确值覆盖掉。
 
 实测：启动首帧即为深青；失焦 → 变白 34ms；聚焦 → 变深青 17ms。
+
+## 性能：两条"卡 UI"的路径（2026-11-23 重构）
+
+### 1. 屏幕取色（已删除）
+
+`GetPixel` 在本机**每个像素 16.5ms**（驱动每次都要全屏回读）。旧版为了"校色"在焦点变化后取 81 个点，
+等于每次切焦点阻塞 UI **1.3 秒**——用户感受到的"鼠标卡住""拖窗口卡住"就是它。
+现在配色完全由 `ChromeTheme` 从注册表推导（`AccentColor` / `ColorPrevalence` / `AppsUseLightTheme`），
+首次加载后纯内存取值，焦点切换 0 I/O。**不要再往 UI 线程加任何屏幕读取。**
+
+### 2. 降采样图构建（已移到工作线程）
+
+`WIC 缩放 + D2D 上传` 实测 **70–82ms**，原先在 `ApplyMipIfDue()` 里同步执行，
+每次缩放跨过 2 的幂次阈值都会卡一下。现在 `MipBuilder`（src/mip.*）在后台线程完成
+解码→缩放→取像素，UI 线程只调 `Renderer::SetPixelsSource()` 做一次小位图上传。
+换图时 `Cancel()` 递增 generation，过期的结果会被丢弃。
+
+实测（`SendMessageTimeout(WM_NULL)` 测 UI 线程响应）：
+- 空闲 0.2ms / 最大 0.8ms
+- 焦点切换 0.2ms / 最大 2.8ms（重构前 ~1300ms）
+- 缩放触发重建 0.10ms / 最大 0.9ms（重构前 ~80ms）
+
+### 3. 其它随之清理的结构问题
+
+- 菜单文字宽度按 DPI 缓存（`RefreshMenuMetrics`）：原先每次 `WM_SIZE` 都新建两个 DWrite 文本布局，
+  而拖动窗口时 `WM_SIZE` 是高频的。
+- 删掉已死的代码：`FillTriangleF` / `EnsureUnitTriangle` / `unitTri_`（改用线段画图标）、
+  旧的 `Overlay` 叠加层与 `DrawOverlay`、未使用的 `ClientW/ClientH`、`kOverlayIdleMs`。
+- 教训：一次失败的字符串拼接让 `main.cpp` 整体重复（WndProc 出现两次）。**改大文件用编辑工具或
+  fossil revert 兜底，不要用长串 Replace 拼接。**
