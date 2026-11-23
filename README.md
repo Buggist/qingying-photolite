@@ -78,7 +78,7 @@ bin\PhotoLite.exe --selftest tests\images\big.jpg tests\out\big.png 1100 760
 bin\PhotoLite.exe --bench tests\images\big.jpg tests\out\bench.txt
 ```
 
-另有三个内部测试开关（会往 exe 同目录写 `photolite-drop.log`，正常使用不会写）：
+另有几个内部测试开关（会往 exe 同目录写 `photolite-drop.log` / `photolite-test.log`，正常使用不会写）：
 
 ```bat
 :: 在进程内投递 WM_DROPFILES，验证拖放链路
@@ -89,7 +89,21 @@ bin\PhotoLite.exe --test-delete 图片路径 raw
 
 :: 不解码直接删，用于区分“程序持有句柄”还是“外部软件拦截”
 bin\PhotoLite.exe --test-del 图片路径
+
+:: 模拟换到目标 DPI 的显示器：投递 WM_DPICHANGED（带建议矩形），
+:: 把布局/字号/视图重钳制的前后快照写进 photolite-test.log
+bin\PhotoLite.exe --test-dpi 144 图片路径
 ```
+
+重命名（F2）对话框是真实窗口交互，自动化脚本在 `tools\test-rename.ps1`：
+
+```bat
+powershell -STA -ExecutionPolicy Bypass -File tools\test-rename.ps1 ^
+    -Exe "%TEMP%\photolite-bin\PhotoLite.exe" -SrcImage tests\images\small.bmp
+```
+
+它会：开窗口 → F2 → 截图 → Esc（应取消且不动文件）→ F2 → 输入新名 → 回车 → 断言文件改名且标题更新。
+**注意**：exe 必须先从 `bin\` 复制到别处再跑（火绒会拦本 exe 在项目目录里的改名/删除，见“排障”）。
 
 ## 已知限制
 
@@ -99,6 +113,8 @@ bin\PhotoLite.exe --test-del 图片路径
 - HEIC/AVIF 取决于系统是否装了对应 WIC 解码扩展
 - EXIF 方向中带镜像的两种（5/7）只按旋转处理，不做翻转
 - 尚未接管系统文件关联（当前是绿色版，可后续加开关）
+- 高 DPI 只做了逻辑验证（`--uitest` 按 1.25/1.5/2.0 离屏渲染 + `--test-dpi` 走换屏路径），
+  还没有在真实的 125%/150% 显示器上肉眼过一遍（开发机是 100%）
 
 ## 排障
 
@@ -112,7 +128,7 @@ bin\PhotoLite.exe --test-del 图片路径
 src/            源码（main / render / image / selftest）
 res/            图标、清单、资源脚本
 tests/          测试图生成脚本与自检输出
-tools/          图标生成脚本
+tools/          图标生成脚本、重命名交互测试脚本
 build.bat       构建脚本
 photo-lite.fossil  版本库
 ```
@@ -130,8 +146,12 @@ photo-lite.fossil  版本库
 菜单项：`文件` → 打开、复制图片、退出；`打开` → 用画图编辑、打开方式...；`?` → 帮助。
 按用户要求未实现打印、电子邮件、刻录。
 
-界面可以用离屏模式单独渲染核对，不弹窗口：
+界面可以用离屏模式单独渲染核对，不弹窗口；最后一个参数是 DPI 缩放（默认 1.0，可给 1.25 / 1.5 / 2.0）：
 
 ```bat
-bin\PhotoLite.exe --uitest 图片路径 输出.png [宽] [高] [0窗口态|1全屏态]
+bin\PhotoLite.exe --uitest 图片路径 输出.png [宽] [高] [0窗口态|1全屏态] [DPI 缩放]
 ```
+
+它除了写 PNG，还会写同名 `.txt`：布局数值 + 一组自洽性检查（底栏不压画布、按钮不重叠、
+命中测试与布局一致、播放钮居中……）。`result=ok` 才算通过——不用靠肉眼看截图。
+

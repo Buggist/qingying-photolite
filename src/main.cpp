@@ -108,14 +108,14 @@ bool gVerbose = false;
 
 ULONGLONG NowMs() { return GetTickCount64(); }
 
-// 拖放诊断日志（只在拖放时写，平时零开销）
-void LogDropEvent(const std::wstring& text) {
+// 诊断日志：只在测试模式下写，平时零开销。文件放在 exe 同目录（%TEMP% 会被安全软件挡）。
+void AppendLog(const wchar_t* fileName, const std::wstring& text) {
     wchar_t exePath[MAX_PATH] = {};
     GetModuleFileNameW(nullptr, exePath, MAX_PATH);
     std::wstring path = exePath;
     const size_t slash = path.find_last_of(L'\\');
     if (slash != std::wstring::npos) path.resize(slash + 1);
-    path += L"photolite-drop.log";
+    path += fileName;
 
     HANDLE h = CreateFileW(path.c_str(), FILE_APPEND_DATA, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr,
                            OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
@@ -135,6 +135,12 @@ void LogDropEvent(const std::wstring& text) {
     WriteFile(h, utf8.data(), static_cast<DWORD>(utf8.size()), &written, nullptr);
     CloseHandle(h);
 }
+
+// 拖放诊断日志（只在拖放时写，平时零开销）
+void LogDropEvent(const std::wstring& text) { AppendLog(L"photolite-drop.log", text); }
+
+// 测试日志：DPI 切换等自检结果
+void LogTest(const std::wstring& text) { AppendLog(L"photolite-test.log", text); }
 
 bool HasImage() { return static_cast<bool>(g.full); }
 
@@ -181,6 +187,25 @@ void UpdateLayout() {
     RefreshMenuMetrics();
     g.layout = ComputeLayout(rc.right - rc.left, rc.bottom - rc.top, s, g.fullscreen, g.slideshow,
                              g.menuFileW, g.menuOpenW);
+}
+
+// 布局快照：测试模式下把关键几何打成一行，用来对比 DPI 切换前后的变化
+std::wstring LayoutSummary() {
+    const UiLayout& l = g.layout;
+    const RECT rc = ClientRect();
+    const int play = static_cast<int>(ToolBtn::Play);
+    const auto r = [](float v) { return static_cast<int>(std::lround(v)); };
+    wchar_t buf[512];
+    swprintf(buf, 512,
+             L"dpi=%u client=%ldx%ld menuH=%ld canvas=%ld,%ld,%ld,%ld row=%ld,%ld,%ld,%ld "
+             L"bar=%d,%d,%d,%d playBox=%d,%d,%d,%d fileW=%d",
+             g.dpi, rc.right - rc.left, rc.bottom - rc.top, l.menuBar.bottom, l.canvas.left,
+             l.canvas.top, l.canvas.right, l.canvas.bottom, l.toolbarRow.left, l.toolbarRow.top,
+             l.toolbarRow.right, l.toolbarRow.bottom, r(l.toolbar.left), r(l.toolbar.top),
+             r(l.toolbar.right), r(l.toolbar.bottom), r(l.buttons[play].left),
+             r(l.buttons[play].top), r(l.buttons[play].right), r(l.buttons[play].bottom),
+             r(g.menuFileW));
+    return buf;
 }
 
 void RefreshUiModel() {
@@ -554,12 +579,67 @@ void DeleteCurrent() {
     LoadCurrent(next, false, false);
 }
 
+// ---------- 重命名对话框 ----------
+// PerMonitorV2 进程里系统不做 DPI 虚拟化，所以这个自绘模态框必须自己按目标 DPI 等比布局：
+// 窗口尺寸、子控件矩形、字体一起缩。不缩的话 150% 屏上会明显偏小、字也发虚。
+constexpr float kRenameClientW = 460.0f;   // 96 DPI 下的客户区基准尺寸
+constexpr float kRenameClientH = 130.0f;
+constexpr float kRenameFontSize = 13.0f;
+const wchar_t* kRenameFontFamily = L"Microsoft YaHei UI";   // 与主界面同族
+
 struct RenameUi {
     std::wstring initial;
     std::wstring result;
     bool ok = false;
     HWND edit = nullptr;
+    HWND label = nullptr;
+    HWND okBtn = nullptr;
+    HWND cancelBtn = nullptr;
+    HFONT font = nullptr;
+    float scale = 1.0f;
 };
+
+int ScalePx(float v, float s) { return static_cast<int>(std::lround(v * s)); }
+
+// 字体与子控件都随 DPI 重建；WM_CREATE 与 WM_DPICHANGED 共用这一份
+void ApplyRenameFont(RenameUi* ui) {
+    if (!ui) return;
+    if (ui->font) DeleteObject(ui->font);
+    LOGFONTW lf{};
+    lf.lfHeight = -ScalePx(kRenameFontSize, ui->scale);
+    lf.lfWeight = FW_NORMAL;
+    lf.lfCharSet = DEFAULT_CHARSET;
+    lf.lfQuality = CLEARTYPE_QUALITY;
+    lstrcpynW(lf.lfFaceName, kRenameFontFamily, LF_FACESIZE);
+    ui->font = CreateFontIndirectW(&lf);
+    if (!ui->font) ui->font = static_cast<HFONT>(GetStockObject(DEFAULT_GUI_FONT));
+
+    for (HWND child : {ui->label, ui->edit, ui->okBtn, ui->cancelBtn}) {
+        if (child) SendMessageW(child, WM_SETFONT, reinterpret_cast<WPARAM>(ui->font), TRUE);
+    }
+}
+
+void LayoutRenameChildren(RenameUi* ui) {
+    if (!ui) return;
+    const float s = ui->scale;
+    if (ui->label) MoveWindow(ui->label, ScalePx(18.0f, s), ScalePx(16.0f, s), ScalePx(300.0f, s),
+                              ScalePx(18.0f, s), TRUE);
+    if (ui->edit) MoveWindow(ui->edit, ScalePx(18.0f, s), ScalePx(40.0f, s), ScalePx(424.0f, s),
+                             ScalePx(26.0f, s), TRUE);
+    if (ui->okBtn) MoveWindow(ui->okBtn, ScalePx(258.0f, s), ScalePx(82.0f, s), ScalePx(88.0f, s),
+                              ScalePx(28.0f, s), TRUE);
+    if (ui->cancelBtn) MoveWindow(ui->cancelBtn, ScalePx(354.0f, s), ScalePx(82.0f, s), ScalePx(88.0f, s),
+                                  ScalePx(28.0f, s), TRUE);
+}
+
+// 按 DPI 把窗口客户区放大到基准尺寸（多出来的部分由标题栏/边框按系统度量补上）
+void SizeRenameWindow(HWND hwnd, float s) {
+    RECT rc{0, 0, ScalePx(kRenameClientW, s), ScalePx(kRenameClientH, s)};
+    AdjustWindowRectExForDpi(&rc, WS_POPUP | WS_CAPTION | WS_SYSMENU, FALSE, WS_EX_DLGMODALFRAME,
+                             static_cast<UINT>(ScalePx(96.0f, s)));
+    SetWindowPos(hwnd, nullptr, 0, 0, rc.right - rc.left, rc.bottom - rc.top,
+                 SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
+}
 
 LRESULT CALLBACK RenameProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     RenameUi* ui = reinterpret_cast<RenameUi*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
@@ -570,33 +650,64 @@ LRESULT CALLBACK RenameProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             ui = static_cast<RenameUi*>(cs->lpCreateParams);
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(ui));
 
-            HWND label = CreateWindowExW(0, L"STATIC", L"新文件名", WS_CHILD | WS_VISIBLE, 18, 16, 300, 18,
-                                         hwnd, nullptr, g.inst, nullptr);
-            HWND edit = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", L"",
-                                        WS_CHILD | WS_VISIBLE | WS_TABSTOP | ES_AUTOHSCROLL, 18, 40, 424, 26,
-                                        hwnd, reinterpret_cast<HMENU>(100), g.inst, nullptr);
-            HWND okBtn = CreateWindowExW(0, L"BUTTON", L"确定",
-                                         WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_DEFPUSHBUTTON, 258, 82, 88, 28,
-                                         hwnd, reinterpret_cast<HMENU>(IDOK), g.inst, nullptr);
-            HWND cancelBtn = CreateWindowExW(0, L"BUTTON", L"取消",
-                                             WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON, 354, 82, 88, 28,
-                                             hwnd, reinterpret_cast<HMENU>(IDCANCEL), g.inst, nullptr);
+            // 位置与尺寸一律交给 LayoutRenameChildren，这里只建控件
+            ui->label = CreateWindowExW(0, L"STATIC", L"新文件名", WS_CHILD | WS_VISIBLE, 0, 0, 0, 0,
+                                        hwnd, nullptr, g.inst, nullptr);
+            ui->edit = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", L"",
+                                       WS_CHILD | WS_VISIBLE | WS_TABSTOP | ES_AUTOHSCROLL, 0, 0, 0, 0,
+                                       hwnd, reinterpret_cast<HMENU>(100), g.inst, nullptr);
+            ui->okBtn = CreateWindowExW(0, L"BUTTON", L"确定",
+                                        WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_DEFPUSHBUTTON, 0, 0, 0, 0,
+                                        hwnd, reinterpret_cast<HMENU>(IDOK), g.inst, nullptr);
+            ui->cancelBtn = CreateWindowExW(0, L"BUTTON", L"取消",
+                                            WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON, 0, 0, 0, 0,
+                                            hwnd, reinterpret_cast<HMENU>(IDCANCEL), g.inst, nullptr);
 
-            HFONT font = static_cast<HFONT>(GetStockObject(DEFAULT_GUI_FONT));
-            for (HWND child : {label, edit, okBtn, cancelBtn}) {
-                SendMessageW(child, WM_SETFONT, reinterpret_cast<WPARAM>(font), TRUE);
-            }
+            ApplyRenameFont(ui);
+            LayoutRenameChildren(ui);
 
-            SetWindowTextW(edit, ui->initial.c_str());
-            ui->edit = edit;
+            SetWindowTextW(ui->edit, ui->initial.c_str());
 
             // 默认选中主文件名（不含扩展名）
             const int dot = static_cast<int>(ui->initial.find_last_of(L'.'));
             const int selEnd = (dot > 0) ? dot : static_cast<int>(ui->initial.size());
-            SendMessageW(edit, EM_SETSEL, 0, selEnd);
-            SetFocus(edit);
+            SendMessageW(ui->edit, EM_SETSEL, 0, selEnd);
+            SetFocus(ui->edit);
             return 0;
         }
+        // 对话框被激活时把焦点放到输入框。
+        // WM_CREATE 里那次 SetFocus 是靠不住的：那时窗口还没激活，焦点设不进去，
+        // 结果就是"弹出对话框但打字没反应"。WM_ACTIVATE 才是可靠的时机。
+        case WM_ACTIVATE:
+            if (LOWORD(wp) != WA_INACTIVE && ui && ui->edit) {
+                SetFocus(ui->edit);
+                const int dot = static_cast<int>(ui->initial.find_last_of(L'.'));
+                const int selEnd = (dot > 0) ? dot : static_cast<int>(ui->initial.size());
+                SendMessageW(ui->edit, EM_SETSEL, 0, selEnd);
+            }
+            return 0;
+        // 对话框被拖到别的 DPI 屏：按建议矩形重建尺寸，字体与控件一起重排
+        case WM_DPICHANGED: {
+            if (!ui) break;
+            const RECT* suggested = reinterpret_cast<const RECT*>(lp);
+            ui->scale = static_cast<float>(HIWORD(wp)) / 96.0f;
+            ApplyRenameFont(ui);
+            if (suggested) {
+                SetWindowPos(hwnd, nullptr, suggested->left, suggested->top,
+                             suggested->right - suggested->left, suggested->bottom - suggested->top,
+                             SWP_NOZORDER | SWP_NOACTIVATE);
+            } else {
+                SizeRenameWindow(hwnd, ui->scale);
+            }
+            LayoutRenameChildren(ui);
+            return 0;
+        }
+        case WM_NCDESTROY:
+            if (ui && ui->font) {
+                DeleteObject(ui->font);
+                ui->font = nullptr;
+            }
+            break;
         case WM_COMMAND: {
             if (!ui) return 0;
             const int id = LOWORD(wp);
@@ -628,35 +739,76 @@ LRESULT CALLBACK RenameProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     return DefWindowProcW(hwnd, msg, wp, lp);
 }
 
-bool PromptRename(HWND owner, const std::wstring& current, std::wstring& out) {
+void RegisterRenameClass() {
     static bool registered = false;
-    if (!registered) {
-        WNDCLASSEXW wc{};
-        wc.cbSize = sizeof(wc);
-        wc.lpfnWndProc = RenameProc;
-        wc.hInstance = g.inst;
-        wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
-        wc.hbrBackground = reinterpret_cast<HBRUSH>(COLOR_BTNFACE + 1);
-        wc.lpszClassName = L"PhotoLiteRename";
-        RegisterClassExW(&wc);
-        registered = true;
+    if (registered) return;
+    WNDCLASSEXW wc{};
+    wc.cbSize = sizeof(wc);
+    wc.lpfnWndProc = RenameProc;
+    wc.hInstance = g.inst;
+    wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
+    wc.hbrBackground = reinterpret_cast<HBRUSH>(COLOR_BTNFACE + 1);
+    wc.lpszClassName = L"PhotoLiteRename";
+    RegisterClassExW(&wc);
+    registered = true;
+}
+
+// 建对话框窗口本身（不含模态循环、不定位）。scale 决定窗口尺寸、控件位置与字号。
+// 单独拆出来是为了让 --test-dpi 能在任意缩放下检查这套布局，而不必真的改系统 DPI。
+HWND CreateRenameWindow(HWND owner, const std::wstring& current, RenameUi& ui, float scale, int x,
+                        int y) {
+    RegisterRenameClass();
+    ui.initial = current;
+    ui.scale = (scale > 0.0f) ? scale : 1.0f;
+
+    const DWORD style = WS_POPUP | WS_CAPTION | WS_SYSMENU;
+    const DWORD exStyle = WS_EX_DLGMODALFRAME | WS_EX_TOPMOST;
+    RECT wrc{0, 0, ScalePx(kRenameClientW, ui.scale), ScalePx(kRenameClientH, ui.scale)};
+    AdjustWindowRectExForDpi(&wrc, style, FALSE, exStyle, static_cast<UINT>(ScalePx(96.0f, ui.scale)));
+    return CreateWindowExW(exStyle, L"PhotoLiteRename", L"重命名", style, x, y, wrc.right - wrc.left,
+                           wrc.bottom - wrc.top, owner, nullptr, g.inst, &ui);
+}
+
+// 对话框几何快照（测试日志用）：窗口尺寸 + 各子控件尺寸与相对位置
+std::wstring RenameGeometry(HWND dlg, const RenameUi& ui) {
+    RECT dr{};
+    GetWindowRect(dlg, &dr);
+    const auto part = [&](HWND h) {
+        RECT r{};
+        if (h) GetWindowRect(h, &r);
+        return std::to_wstring(r.right - r.left) + L"x" + std::to_wstring(r.bottom - r.top) + L"@" +
+               std::to_wstring(r.left - dr.left) + L"," + std::to_wstring(r.top - dr.top);
+    };
+    return std::to_wstring(dr.right - dr.left) + L"x" + std::to_wstring(dr.bottom - dr.top) +
+           L" label=" + part(ui.label) + L" edit=" + part(ui.edit) + L" ok=" + part(ui.okBtn) +
+           L" cancel=" + part(ui.cancelBtn);
+}
+
+bool PromptRename(HWND owner, const std::wstring& current, std::wstring& out) {
+    RenameUi ui;
+    const UINT dpi = owner ? GetDpiForWindow(owner) : 96;
+    const float scale = (dpi > 0) ? static_cast<float>(dpi) / 96.0f : 1.0f;
+
+    HWND dlg = CreateRenameWindow(owner, current, ui, scale, 0, 0);
+    if (!dlg) {
+        LogTest(L"rename: CreateWindowExW failed err=" + std::to_wstring(GetLastError()) + L" scale=" +
+                std::to_wstring(scale));
+        return false;
     }
 
-    RenameUi ui;
-    ui.initial = current;
-
-    RECT orc;
+    // 居中到主窗口
+    RECT dr{};
+    RECT orc{};
+    GetWindowRect(dlg, &dr);
     GetWindowRect(owner, &orc);
-    const int w = 460;
-    const int h = 160;
-    const int x = orc.left + ((orc.right - orc.left) - w) / 2;
-    const int y = orc.top + ((orc.bottom - orc.top) - h) / 2;
-
-    HWND dlg = CreateWindowExW(WS_EX_DLGMODALFRAME | WS_EX_TOPMOST, L"PhotoLiteRename", L"重命名",
-                               WS_POPUP | WS_CAPTION | WS_SYSMENU, x, y, w, h, owner, nullptr, g.inst, &ui);
-    if (!dlg) return false;
+    const int w = dr.right - dr.left;
+    const int h = dr.bottom - dr.top;
+    SetWindowPos(dlg, nullptr, orc.left + ((orc.right - orc.left) - w) / 2,
+                 orc.top + ((orc.bottom - orc.top) - h) / 2, 0, 0,
+                 SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
 
     ShowWindow(dlg, SW_SHOW);
+    SetForegroundWindow(dlg);   // 让 WM_ACTIVATE 走到，焦点才会落到输入框
     EnableWindow(owner, FALSE);
 
     MSG msg;
@@ -696,6 +848,9 @@ void RenameCurrent() {
 
     if (!MoveFileW(oldPath.c_str(), newPath.c_str())) {
         const DWORD e = GetLastError();
+        // 失败原因写进日志：err=5(拒绝访问) 多为安全软件拦截，err=32 才是真的文件被占用
+        LogTest(L"rename: MoveFileW failed err=" + std::to_wstring(e) + L" from=[" + oldPath + L"] to=[" +
+                newPath + L"]");
         LoadCurrent(g.index, false, true);  // 恢复显示
         if (e == ERROR_ALREADY_EXISTS || e == ERROR_FILE_EXISTS) {
             MessageBoxW(g.hwnd, L"这个文件名已经存在了。", PL_APP_NAME, MB_ICONWARNING | MB_OK);
@@ -1142,7 +1297,15 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                              SWP_NOZORDER | SWP_NOACTIVATE);
             }
             UpdateLayout();
-            if (g.view.fitMode) LayoutFit();
+            // 换屏后画布尺寸变了：适应模式重新适配，手动缩放模式至少要把图钳回可视区
+            if (HasImage()) {
+                if (g.view.fitMode) {
+                    LayoutFit();
+                } else {
+                    ClampView();
+                    MarkViewChanged();
+                }
+            }
             Repaint();
             return 0;
         }
@@ -1576,17 +1739,19 @@ int WINAPI WinMain(HINSTANCE inst, HINSTANCE, LPSTR, int) {
         return rc;
     }
 
-    // 界面离屏渲染：--uitest <图片|空> <输出.png> [宽] [高] [0窗口态|1全屏态]
+    // 界面离屏渲染：--uitest <图片|空> <输出.png> [宽] [高] [0窗口态|1全屏态] [DPI 缩放]
     if (argc >= 4 && _wcsicmp(argv[1], L"--uitest") == 0) {
         int cw = 1100;
         int ch = 760;
         int mode = 0;
+        float uiScale = 1.0f;
         if (argc >= 6) {
             cw = _wtoi(argv[4]);
             ch = _wtoi(argv[5]);
         }
         if (argc >= 7) mode = _wtoi(argv[6]);
-        const int rc = RunUiTest(argv[2], argv[3], cw, ch, mode);
+        if (argc >= 8) uiScale = static_cast<float>(_wtof(argv[7]));
+        const int rc = RunUiTest(argv[2], argv[3], cw, ch, mode, uiScale);
         LocalFree(argv);
         g.wic.Reset();
         CoUninitialize();
@@ -1680,6 +1845,55 @@ int WINAPI WinMain(HINSTANCE inst, HINSTANCE, LPSTR, int) {
         LogDropEvent(L"test-delete -> 文件仍在=" + std::wstring(stillThere ? L"是" : L"否") +
                      L"  列表前=" + std::to_wstring(before) + L"  列表后=" +
                      std::to_wstring(g.files.size()) + L"  当前=" + g.doc.path);
+        Repaint();
+    }
+
+    // DPI 切换自测：--test-dpi <目标DPI> <图片>
+    // 真实换屏要改系统缩放，代价大也没法自动化。这里按 OS 的契约自己投递 WM_DPICHANGED
+    // （带建议矩形），覆盖 SetUiScale / UpdateLayout / 视图重钳制这一整条路径，
+    // 再用 photolite-test.log 里的前后快照验证几何确实按比例变了。
+    if (argc >= 4 && _wcsicmp(argv[1], L"--test-dpi") == 0) {
+        gVerbose = true;
+        const int targetDpi = _wtoi(argv[2]);
+        OpenPath(argv[3]);
+        const std::wstring before = LayoutSummary();
+        const float beforeFileW = g.menuFileW;
+        const UINT fromDpi = g.dpi > 0 ? g.dpi : 96;
+        const float ratio = static_cast<float>(targetDpi) / static_cast<float>(fromDpi);
+
+        RECT wr{};
+        GetWindowRect(hwnd, &wr);
+        RECT suggested{};
+        suggested.left = wr.left;
+        suggested.top = wr.top;
+        suggested.right = wr.left + static_cast<LONG>(std::lround((wr.right - wr.left) * ratio));
+        suggested.bottom = wr.top + static_cast<LONG>(std::lround((wr.bottom - wr.top) * ratio));
+
+        SendMessageW(hwnd, WM_DPICHANGED, MAKELONG(targetDpi, targetDpi),
+                     reinterpret_cast<LPARAM>(&suggested));
+        const std::wstring after = LayoutSummary();
+
+        LogTest(L"test-dpi " + std::to_wstring(targetDpi) + L"  before: " + before);
+        LogTest(L"test-dpi " + std::to_wstring(targetDpi) + L"  after : " + after);
+        LogTest(L"test-dpi " + std::to_wstring(targetDpi) + L"  menuTextW=" +
+                std::to_wstring(static_cast<int>(std::lround(beforeFileW))) + L"->" +
+                std::to_wstring(static_cast<int>(std::lround(g.menuFileW))) + L"  viewScale=" +
+                std::to_wstring(static_cast<int>(std::lround(g.view.scale * 100.0f))) + L"%  fit=" +
+                std::to_wstring(g.view.fitMode ? 1 : 0));
+
+        // 同一个缩放下建一个重命名对话框检查它的 DPI 布局（建完即销毁，不跑模态循环）。
+        // 系统不允许跨进程投递 WM_DPICHANGED，所以这条路径只能这样验证。
+        RenameUi tui;
+        const float dialogScale = static_cast<float>(targetDpi) / 96.0f;
+        HWND dlg = CreateRenameWindow(hwnd, L"示例文件名.jpg", tui, dialogScale, 0, 0);
+        if (dlg) {
+            LogTest(L"test-dpi " + std::to_wstring(targetDpi) + L"  renameDialog: " +
+                    RenameGeometry(dlg, tui));
+            DestroyWindow(dlg);
+        } else {
+            LogTest(L"test-dpi " + std::to_wstring(targetDpi) + L"  renameDialog: create-failed err=" +
+                    std::to_wstring(GetLastError()));
+        }
         Repaint();
     }
 

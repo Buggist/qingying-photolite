@@ -204,11 +204,27 @@ LRESULT CALLBACK BenchProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
 }
 }  // namespace
 
-// 界面离屏渲染：核对菜单条 / 工具条 / 图标
+namespace {
+// 布局自洽性检查：把"本该成立"的几何关系写成断言，替代肉眼盯截图
+struct UiCheck {
+    bool ok = true;
+    std::wstring log;
+
+    void add(bool cond, const wchar_t* name) {
+        log += cond ? L"check=ok   " : L"check=FAIL ";
+        log += name;
+        log += L"\n";
+        if (!cond) ok = false;
+    }
+};
+}  // namespace
+
+// 界面离屏渲染：核对菜单条 / 工具条 / 图标；uiScale 模拟目标 DPI
 int RunUiTest(const std::wstring& imagePath, const std::wstring& outPath, int canvasW, int canvasH,
-              int mode) {
+              int mode, float uiScale) {
     if (canvasW <= 0) canvasW = 1100;
     if (canvasH <= 0) canvasH = 760;
+    if (!(uiScale > 0.0f)) uiScale = 1.0f;
 
     ComPtr<IWICImagingFactory> wic;
     if (FAILED(CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER,
@@ -247,11 +263,83 @@ int RunUiTest(const std::wstring& imagePath, const std::wstring& outPath, int ca
     const bool hasImage = !imagePath.empty() && LoadImage(wic.Get(), imagePath, doc, pixels, err);
 
     const bool fullscreen = (mode == 1);
-    const float s = 1.0f;
+    const float s = uiScale;
+    // 字体也按同一 scale 重建，否则测出来的文字宽度和真机不一致
+    renderer.SetUiScale(s);
 
     UiLayout layout = ComputeLayout(canvasW, canvasH, s, fullscreen, false,
                                     renderer.MeasureText(L"文件(F)", UiFont::Menu),
                                     renderer.MeasureText(L"打开(O)", UiFont::Menu));
+
+    UiCheck chk;
+    if (!fullscreen) {
+        chk.add(layout.hasMenuBar && layout.menuBar.bottom > 0, L"menu_bar_present");
+        chk.add(layout.fileItem.right > layout.fileItem.left + s, L"menu_file_item_has_width");
+        chk.add(layout.openItem.right > layout.openItem.left + s, L"menu_open_item_has_width");
+        chk.add(layout.openItem.left >= layout.fileItem.right - 0.01f, L"menu_items_in_order");
+        chk.add(layout.helpBtn.right <= static_cast<float>(canvasW), L"help_btn_inside_window");
+        chk.add(layout.helpBtn.top >= 0.0f && layout.helpBtn.bottom <= layout.menuBar.bottom,
+                L"help_btn_inside_menu_bar");
+    } else {
+        chk.add(!layout.hasMenuBar && layout.menuBar.bottom == 0, L"fullscreen_hides_menu_bar");
+    }
+
+    chk.add(layout.hasToolbarRow, L"toolbar_row_present");
+    chk.add(layout.canvas.bottom == layout.toolbarRow.top, L"canvas_meets_toolbar_row");
+    chk.add(layout.toolbarRow.bottom == canvasH, L"toolbar_row_pinned_to_bottom");
+    chk.add(layout.toolbar.left >= 0.0f && layout.toolbar.right <= static_cast<float>(canvasW),
+            L"toolbar_inside_window");
+    chk.add(layout.toolbar.top >= static_cast<float>(layout.toolbarRow.top) &&
+                layout.toolbar.bottom <= static_cast<float>(canvasH),
+            L"toolbar_inside_its_row");
+
+    // 按钮几何：水平方向两两不重叠；普通钮完全落在胶囊内；
+    // 播放钮是"悬浮圆"（直径大于胶囊高度，这是设计本身），只要求竖直居中且在底栏行内。
+    const int count = static_cast<int>(ToolBtn::Count);
+    const int play = static_cast<int>(ToolBtn::Play);
+    const float barMid = (layout.toolbar.top + layout.toolbar.bottom) * 0.5f;
+    bool noOverlap = true;
+    bool hitOk = true;
+    bool boxesOk = true;
+    for (int i = 0; i < count; ++i) {
+        const D2D1_RECT_F& b = layout.buttons[i];
+        if (i > 0 && b.left < layout.buttons[i - 1].right - 0.01f) noOverlap = false;
+
+        if (i != play) {
+            if (b.left < layout.toolbar.left || b.right > layout.toolbar.right ||
+                b.top < layout.toolbar.top || b.bottom > layout.toolbar.bottom) {
+                boxesOk = false;
+            }
+        } else {
+            if (std::fabs((b.top + b.bottom) * 0.5f - barMid) > 0.5f) boxesOk = false;
+            if (b.top < static_cast<float>(layout.toolbarRow.top) ||
+                b.bottom > static_cast<float>(layout.toolbarRow.bottom)) {
+                boxesOk = false;
+            }
+            // 悬出胶囊的幅度不应超过胶囊高度的一半，否则就成了"跑出底栏"
+            const float overhang = ((b.bottom - b.top) - (layout.toolbar.bottom - layout.toolbar.top)) * 0.5f;
+            if (overhang > (layout.toolbar.bottom - layout.toolbar.top) * 0.5f) boxesOk = false;
+        }
+
+        const int hx = static_cast<int>(std::lround((b.left + b.right) * 0.5f));
+        const int hy = static_cast<int>(std::lround((b.top + b.bottom) * 0.5f));
+        if (HitTestToolbar(layout, hx, hy) != i) hitOk = false;
+    }
+    chk.add(noOverlap, L"tool_buttons_no_overlap");
+    chk.add(boxesOk, L"tool_buttons_within_toolbar");
+    chk.add(hitOk, L"hit_test_matches_layout");
+
+    // 播放钮必须居中（左 4 右 4 的布局约束）
+    const float playMid = (layout.buttons[play].left + layout.buttons[play].right) * 0.5f;
+    chk.add(std::fabs(playMid - static_cast<float>(canvasW) * 0.5f) <= s, L"play_button_centered");
+
+    // 图标不能溢出按钮盒子（线条图标最容易在放大时画出界）
+    bool iconsFit = true;
+    for (int i = 0; i < count; ++i) {
+        const D2D1_RECT_F& b = layout.buttons[i];
+        if (b.right - b.left < 24.0f * s || b.bottom - b.top < 24.0f * s) iconsFit = false;
+    }
+    chk.add(iconsFit, L"tool_buttons_big_enough_for_icons");
 
     if (hasImage) renderer.SetSource(pixels.Get(), nullptr, 0, 0);
 
@@ -300,9 +388,32 @@ int RunUiTest(const std::wstring& imagePath, const std::wstring& outPath, int ca
         return 8;
     }
 
-    return SavePng(wic.Get(), canvas.Get(), outPath, static_cast<UINT>(canvasW), static_cast<UINT>(canvasH))
-               ? 0
-               : 9;
+    const bool saved =
+        SavePng(wic.Get(), canvas.Get(), outPath, static_cast<UINT>(canvasW), static_cast<UINT>(canvasH));
+
+    // 报告：布局数值 + 检查结果
+    FILE* f = nullptr;
+    _wfopen_s(&f, (outPath + L".txt").c_str(), L"wb");
+    if (f) {
+        fwprintf(f, L"output=%ls\n", outPath.c_str());
+        fwprintf(f, L"canvas=%dx%d\nmode=%d\nuiScale=%.2f\n", canvasW, canvasH, mode,
+                 static_cast<double>(s));
+        fwprintf(f, L"menuBarH=%ld\ncanvasRect=%ld,%ld,%ld,%ld\n", layout.menuBar.bottom,
+                 layout.canvas.left, layout.canvas.top, layout.canvas.right, layout.canvas.bottom);
+        fwprintf(f, L"toolbarRow=%ld,%ld,%ld,%ld\n", layout.toolbarRow.left, layout.toolbarRow.top,
+                 layout.toolbarRow.right, layout.toolbarRow.bottom);
+        fwprintf(f, L"toolbar=%.2f,%.2f,%.2f,%.2f\n", static_cast<double>(layout.toolbar.left),
+                 static_cast<double>(layout.toolbar.top), static_cast<double>(layout.toolbar.right),
+                 static_cast<double>(layout.toolbar.bottom));
+        fwprintf(f, L"fileW=%.2f\nopenW=%.2f\n", static_cast<double>(layout.fileItem.right - layout.fileItem.left),
+                 static_cast<double>(layout.openItem.right - layout.openItem.left));
+        fwprintf(f, L"playMid=%.2f\n", static_cast<double>(playMid));
+        fwprintf(f, L"%ls", chk.log.c_str());
+        fwprintf(f, L"result=%ls\n", (saved && chk.ok) ? L"ok" : L"fail");
+        fclose(f);
+    }
+
+    return (saved && chk.ok) ? 0 : 9;
 }
 
 // 用隐藏窗口 + 真实 HwndRenderTarget 测首帧耗时（不显示窗口，不占前台）

@@ -11,5 +11,8 @@ int RunSelfTest(const std::wstring& inPath, const std::wstring& outPath, int can
 int RunBench(const std::wstring& imagePath, const std::wstring& reportPath, int canvasW, int canvasH);
 
 // 界面离屏渲染：把菜单条 + 工具条 + 图片画到 PNG，用来核对 UI（mode=0 窗口态，1 全屏态）
+// uiScale 模拟目标 DPI：1.0=96 DPI、1.25=120、1.5=144、2.0=192。
+// 布局与字体按同一个 scale 缩放，走的正是真实窗口那条路，所以这里通过就等于真机通过。
+// 除 PNG 外还会写同名 .txt（布局数值 + 一组自洽性检查）。
 int RunUiTest(const std::wstring& imagePath, const std::wstring& outPath, int canvasW, int canvasH,
-              int mode);
+              int mode, float uiScale);

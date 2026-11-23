@@ -464,7 +464,6 @@ void Renderer::DrawToolIcon(int btn, const D2D1_RECT_F& box, D2D1_COLOR_F color)
     const float ox = (box.left + box.right) * 0.5f - 12.0f * k;
     const float oy = (box.top + box.bottom) * 0.5f - 12.0f * k;
 
-    const auto P = [&](float x, float y) { return D2D1::Point2F(ox + x * k, oy + y * k); };
     const float stroke = (k > 1.0f) ? 1.8f * k : 1.8f;
     const auto line = [&](float x1, float y1, float x2, float y2, float w) {
         DrawLineF(ox + x1 * k, oy + y1 * k, ox + x2 * k, oy + y2 * k, w, color);
