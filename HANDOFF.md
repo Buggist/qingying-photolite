@@ -352,11 +352,27 @@ bin\PhotoLite.exe --test-dpi 144 tests\images\big.jpg
 | `C:\Users\Administrator` | **成功** | — |
 | `D:\` | **成功** | — |
 
-结论：与本项目代码无关——**桌面目录下运行的进程被安全软件整体拒绝"修改壁纸"这类系统设置**
-（本机装有火绒：`HipsDaemon` / `HipsTray`）。SPI 和 COM 两条路一起被拒，所以换 API、换参数、
-加清单、提前到窗口创建前调用统统无效（这些变体都试过了）。把 exe 从桌面目录复制出去立刻正常，
-实测「设为桌面背景」成功：注册表 `HKCU\Control Panel\Desktop\WallPaper` 从临时图变成目标图，
-且没有错误框。
+**真正的机制（2026-11-24 复查，推翻了"火绒拦截"这个初判）**：出问题的是进程令牌的**完整性级别**。
+
+`tests/scopeprobe.cpp`（诊断小程序，编译：`g++ -std=c++17 -municode -O1 -o scope.exe
+tests/scopeprobe.cpp -mconsole -static -lshell32 -ladvapi32`）在同一个 exe 上打印令牌并试六件事：
+
+| 运行位置 | 令牌完整性 | SPI 壁纸 | SPI 鼠标速度 | 写 Themes 目录 | 写 HKCU\Control Panel\Desktop | 写 HKCU\Software |
+|---|---|---|---|---|---|---|
+| `%TEMP%` | **High 0x3000** | ok | ok | ok | ok | ok |
+| 桌面工作区（含 photo-lite\bin） | **Low 0x1000** | err=5 | err=5 | err=5 | err=5 | err=5 |
+
+也就是说：低完整性令牌下**所有**系统设置修改和 HKCU 写入都被拒（不只是壁纸），而 exe 放在
+非桌面位置就是正常的高完整性。**火绒的日志里没有任何一条与轻影/壁纸相关的记录**（它拦别的会记，
+例如日志里有它对 PowerShell 的 sysprot 拦截），它的信任区三张表（TrustRegion/WhiteListPath/
+WhiteListHash）也都是空的——所以这不是"黑名单"，也不该去改火绒的配置。
+
+初步判断这个"按位置降权"来自开发时所用 agent 运行环境对工作区内可执行文件的沙箱化。正常用户
+双击运行时应拿到普通令牌；但从桌面目录启动仍会踩到同样的降权，所以最稳的用法还是**把 exe 放到
+非桌面目录**（实测 `%TEMP%` / `C:\Users\Administrator` / `D:\` 都正常，壁纸真的换了）。
+
+复测方法：`Copy-Item` 一份 exe 到 `%TEMP%` 跑，再和桌面里的那份对比 `integrityRid`。
+若日后再遇到"点了没反应/系统拒绝"，先跑 `scope.exe` 看令牌，别猜安全软件。
 
 程序侧已做的处理：失败提示直接写出这条原因和解决办法（"把 PhotoLite.exe 复制到别的位置，或者
 在安全软件里给它放行"），而不是只说"系统拒绝了"。--verbose 时日志里另有一行 `SetAsWallpaper failed err=`。
