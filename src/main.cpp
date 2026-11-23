@@ -889,20 +889,6 @@ void OnPaint() {
     }
     g.renderer.DrawToolBar(g.ui, g.layout);
 
-    // 客户端内描边：让窗口看起来和标题栏同色（系统边框由 DWM 绘制，Win10 改不了颜色；
-    // 照片查看器是自绘外壳才做到整窗一色，这里退一步在自己的画布边缘描一圈等价的边）。
-    if (!g.fullscreen && !g.slideshow) {
-        const RECT rc = ClientRect();
-        const float s = (g.dpi > 0) ? static_cast<float>(g.dpi) / 96.0f : 1.0f;
-        const float t = std::max(1.0f, std::round(s));   // 100% 1px、150% 2px
-        const float w = static_cast<float>(rc.right);
-        const float h = static_cast<float>(rc.bottom);
-        g.renderer.FillRectF(D2D1::RectF(0.0f, 0.0f, w, t), g.rowColor);            // 上
-        g.renderer.FillRectF(D2D1::RectF(0.0f, h - t, w, h), g.rowColor);           // 下
-        g.renderer.FillRectF(D2D1::RectF(0.0f, 0.0f, t, h), g.rowColor);            // 左
-        g.renderer.FillRectF(D2D1::RectF(w - t, 0.0f, w, h), g.rowColor);           // 右
-    }
-
     const HRESULT hr = g.renderer.End();
     EndPaint(g.hwnd, &ps);
 
@@ -1267,51 +1253,9 @@ void LoadWindowState(int& x, int& y, int& w, int& h, bool& maximized) {
 
 // ---------- 窗口过程 ----------
 
-// 自绘非客户区边框：让窗口外框跟随标题栏配色。
-// 系统在 Win10 上只会给白色/灰色边框，而原生照片查看器的外框和标题栏同色（深青），
-// 白色边框在深色标题栏下很抢眼，所以左/右/下三条边我们自己填成标题栏颜色。
-void PaintWindowFrame(HWND hwnd) {
-    if (!hwnd) return;
-
-    RECT wr{};
-    RECT cr{};
-    POINT tl{0, 0};
-    if (!GetWindowRect(hwnd, &wr) || !GetClientRect(hwnd, &cr)) return;
-    ClientToScreen(hwnd, &tl);
-
-    const int left = tl.x - wr.left;
-    const int top = tl.y - wr.top;
-    const int right = wr.right - (tl.x + cr.right);
-    const int bottom = wr.bottom - (tl.y + cr.bottom);
-    if (left <= 0 && right <= 0 && bottom <= 0) return;
-
-    const D2D1_COLOR_F c = g.rowColor;
-    const COLORREF rgb =
-        RGB(static_cast<int>(c.r * 255.0f + 0.5f), static_cast<int>(c.g * 255.0f + 0.5f),
-            static_cast<int>(c.b * 255.0f + 0.5f));
-
-    HDC dc = GetWindowDC(hwnd);
-    if (!dc) return;
-    HBRUSH brush = CreateSolidBrush(rgb);
-    if (brush) {
-        const int w = wr.right - wr.left;
-        const int h = wr.bottom - wr.top;
-        RECT rl{0, 0, left, h};              // 左
-        RECT rr{w - right, 0, w, h};         // 右
-        RECT rb{0, h - bottom, w, h};        // 下（顶部留给标题栏，由系统绘制）
-        FillRect(dc, &rl, brush);
-        FillRect(dc, &rr, brush);
-        FillRect(dc, &rb, brush);
-        (void)top;
-        DeleteObject(brush);
-    }
-    ReleaseDC(hwnd, dc);
-}
-
-// 标题栏配色变了：客户区重画之外，边框也要重画
-void RepaintFrame() {
-    if (g.hwnd) RedrawWindow(g.hwnd, nullptr, nullptr, RDW_FRAME | RDW_INVALIDATE);
-}
+// 说明（2026-11-24 实测）：Win10 的系统边框由 DWM 合成，应用在 WM_NCPAINT 里画的内容
+// 会被覆盖；改边框色的官方属性 DWMWA_BORDER_COLOR 只有 Win11 才有。所以这里不再尝试
+// 自绘边框——要做成"整窗一色"只能彻底自绘外壳（不值得），保留系统浅灰边框。
 
 LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     switch (msg) {
@@ -1326,19 +1270,11 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             g.dpi = GetDpiForWindow(hwnd);
             return 0;
 
-        // 边框自己画：先让系统铺完底，再用标题栏颜色覆盖左/右/下三条边
-        case WM_NCPAINT: {
-            const LRESULT result = DefWindowProcW(hwnd, msg, wp, lp);
-            PaintWindowFrame(hwnd);
-            return result;
-        }
-
-        // 焦点或主题变化 → 重新取标题栏颜色（底栏和窗口边框都要跟着变）
+        // 焦点或主题变化 → 重新取标题栏颜色（底栏要跟着变）
         case WM_ACTIVATE:
         case WM_NCACTIVATE:
             // 先按系统配色公式立刻定色（0 延迟），350ms 后再采样校正一次
             g.rowColor = g.theme.CaptionColor(wp != 0);
-            RepaintFrame();
             Repaint();
             break;
 
@@ -1347,7 +1283,6 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         case 0x0320:   // WM_DWMCOLORIZATIONCOLORCHANGED
             g.theme.Invalidate();
             g.rowColor = g.theme.CaptionColor(GetForegroundWindow() == hwnd);
-            RepaintFrame();
             Repaint();
             break;
 
