@@ -116,7 +116,11 @@ bool Renderer::Init(HWND hwnd) {
 }
 
 void Renderer::Shutdown() {
-    bitmap_.Reset();
+    InvalidateBitmaps();
+    ClearLevels();
+    baseSrc_.Reset();
+    docW_ = 0;
+    docH_ = 0;
     brush_.Reset();
     fmtLeft_.Reset();
     fmtRight_.Reset();
@@ -126,8 +130,6 @@ void Renderer::Shutdown() {
     fmtHint_.Reset();
     rt_.Reset();
     hwndRt_.Reset();
-    srcBase_.Reset();
-    srcMip_.Reset();
     dwrite_.Reset();
     factory_.Reset();
     hwnd_ = nullptr;
@@ -223,7 +225,7 @@ bool Renderer::EnsureDevice() {
     rt_->SetDpi(96.0f, 96.0f);
 
     EnsureBrush();
-    if (srcDirty_ || !bitmap_) RebuildBitmaps();
+    EnsureBitmaps();
     return true;
 }
 
@@ -235,7 +237,7 @@ bool Renderer::AttachTarget(ID2D1RenderTarget* target) {
     rt_->SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
     rt_->SetDpi(96.0f, 96.0f);
     EnsureBrush();
-    if (srcDirty_ || !bitmap_) RebuildBitmaps();
+    EnsureBitmaps();
     return true;
 }
 
@@ -247,13 +249,12 @@ bool Renderer::EnsureBrush() {
 }
 
 void Renderer::DiscardDevice() {
-    bitmap_.Reset();
+    baseBitmap_.Reset();
+    for (int k = 1; k <= kMaxMipLevel; ++k) levels_[k].bitmap.Reset();
     brush_.Reset();
     rt_.Reset();
     hwndRt_.Reset();
-    bmpW_ = 0;
-    bmpH_ = 0;
-    srcDirty_ = true;
+    baseDirty_ = true;
 }
 
 bool Renderer::Resize(UINT width, UINT height) {
@@ -267,80 +268,121 @@ bool Renderer::Resize(UINT width, UINT height) {
     return true;
 }
 
-void Renderer::SetSource(IWICBitmapSource* base, IWICBitmapSource* mip, UINT mipW, UINT mipH) {
-    pixelSource_.clear();
-    pixelW_ = 0;
-    pixelH_ = 0;
-    srcBase_.Set(base);
-    srcMip_.Set(mip);
-    srcMipW_ = mipW;
-    srcMipH_ = mipH;
-    srcDirty_ = true;
-    if (rt_) RebuildBitmaps();
+void Renderer::SetBaseSource(IWICBitmapSource* base) {
+    baseSrc_.Set(base);
+    baseBitmap_.Reset();
+    baseDirty_ = true;
+
+    if (base) {
+        UINT w = 0;
+        UINT h = 0;
+        if (SUCCEEDED(base->GetSize(&w, &h))) {
+            docW_ = w;
+            docH_ = h;
+        }
+    } else {
+        docW_ = 0;
+        docH_ = 0;
+    }
+    if (rt_) EnsureBitmaps();
 }
 
-bool Renderer::SetPixelsSource(std::vector<BYTE>&& pixels, UINT width, UINT height) {
-    if (!rt_ || pixels.empty() || width == 0 || height == 0) return false;
-    pixelSource_ = std::move(pixels);
-    pixelW_ = width;
-    pixelH_ = height;
-    srcBase_.Reset();
-    srcMip_.Reset();
-    srcDirty_ = true;
-    return RebuildBitmaps();
+void Renderer::SetDocumentSize(UINT width, UINT height) {
+    docW_ = width;
+    docH_ = height;
+}
+
+bool Renderer::SetLevelPixels(int level, std::vector<BYTE>&& pixels, UINT width, UINT height) {
+    if (level < 1 || level > kMaxMipLevel) return false;
+    if (width == 0 || height == 0) return false;
+    if (pixels.size() < static_cast<size_t>(width) * 4u * height) return false;
+
+    Level& lv = levels_[level];
+    lv.pixels = std::move(pixels);
+    lv.w = width;
+    lv.h = height;
+    lv.bitmap.Reset();
+
+    if (!rt_) return true;   // 设备还没建好，等 EnsureDevice 里的 EnsureBitmaps
+    return EnsureBitmaps() && static_cast<bool>(lv.bitmap);
+}
+
+void Renderer::ClearLevels() {
+    for (int k = 1; k <= kMaxMipLevel; ++k) {
+        levels_[k].pixels.clear();
+        levels_[k].pixels.shrink_to_fit();
+        levels_[k].bitmap.Reset();
+        levels_[k].w = 0;
+        levels_[k].h = 0;
+    }
+    drawnLevel_ = 0;
+}
+
+bool Renderer::HasDrawable() const {
+    if (baseBitmap_) return true;
+    for (int k = 1; k <= kMaxMipLevel; ++k) {
+        if (levels_[k].bitmap) return true;
+    }
+    return false;
+}
+
+UINT Renderer::LevelWidth(int level) const {
+    if (level <= 0) return docW_;
+    if (level > kMaxMipLevel) return 0;
+    return levels_[level].w;
+}
+
+int Renderer::PickLevel(float needWidth) const {
+    // 从最低分辨率往高分辨率扫：第一个"宽度仍然够用"的级别就是最省的那一级。
+    // 宁可换到更大的图，也绝不放大一张不够分辨率的图——那正是"模糊"的来源。
+    for (int k = kMaxMipLevel; k >= 1; --k) {
+        if (!levels_[k].bitmap) continue;
+        if (static_cast<float>(levels_[k].w) + 0.5f >= needWidth) return k;
+    }
+    if (baseBitmap_ || baseSrc_) return 0;
+    for (int k = 1; k <= kMaxMipLevel; ++k) {   // 没有 0 级时（自检强制走某一级）
+        if (levels_[k].bitmap) return k;
+    }
+    return 0;
 }
 
 void Renderer::InvalidateBitmaps() {
-    srcDirty_ = true;
-    bitmap_.Reset();
-    bmpW_ = 0;
-    bmpH_ = 0;
+    baseBitmap_.Reset();
+    baseDirty_ = true;
+    for (int k = 1; k <= kMaxMipLevel; ++k) levels_[k].bitmap.Reset();
 }
 
-bool Renderer::RebuildBitmaps() {
-    srcDirty_ = false;
-    bitmap_.Reset();
-    bmpW_ = 0;
-    bmpH_ = 0;
+bool Renderer::EnsureBitmaps() {
     if (!rt_) return false;
-
-    if (!pixelSource_.empty() && pixelW_ > 0 && pixelH_ > 0) {
-        D2D1_BITMAP_PROPERTIES px = D2D1::BitmapProperties(
-            D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED), 96.0f, 96.0f);
-        const UINT pitch = static_cast<UINT>(pixelSource_.size() / pixelH_);
-        if (FAILED(rt_->CreateBitmap(D2D1::SizeU(pixelW_, pixelH_), pixelSource_.data(), pitch, px,
-                                     bitmap_.Put())) ||
-            !bitmap_) {
-            return false;
-        }
-        bmpW_ = pixelW_;
-        bmpH_ = pixelH_;
-        return true;
-    }
-
-    IWICBitmapSource* src = srcMip_ ? srcMip_.Get() : srcBase_.Get();
-    if (!src) return true;  // 没有图片是合法状态
 
     D2D1_BITMAP_PROPERTIES props = D2D1::BitmapProperties(
         D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED), 96.0f, 96.0f);
 
-    HRESULT hr = rt_->CreateBitmapFromWicBitmap(src, &props, bitmap_.Put());
-    if (FAILED(hr) && srcMip_) {
-        // 降采样副本建不出来就退回全分辨率
-        hr = rt_->CreateBitmapFromWicBitmap(srcBase_.Get(), &props, bitmap_.Put());
+    // 0 级：全分辨率
+    if (baseDirty_ && baseSrc_ && !baseBitmap_) {
+        baseDirty_ = false;
+        if (FAILED(rt_->CreateBitmapFromWicBitmap(baseSrc_.Get(), &props, baseBitmap_.Put()))) {
+            baseBitmap_.Reset();
+        }
     }
-    if (FAILED(hr) || !bitmap_) return false;
 
-    D2D1_SIZE_U size = bitmap_->GetPixelSize();
-    bmpW_ = size.width;
-    bmpH_ = size.height;
+    // 1..N 级：后台送来的像素
+    for (int k = 1; k <= kMaxMipLevel; ++k) {
+        Level& lv = levels_[k];
+        if (lv.bitmap || lv.pixels.empty() || lv.w == 0 || lv.h == 0) continue;
+        const UINT pitch = lv.w * 4u;
+        if (FAILED(rt_->CreateBitmap(D2D1::SizeU(lv.w, lv.h), lv.pixels.data(), pitch, props,
+                                     lv.bitmap.Put()))) {
+            lv.bitmap.Reset();
+        }
+    }
     return true;
 }
 
 bool Renderer::Begin() {
     if (!EnsureDevice()) return false;
     if (!rt_) return false;
-    if (srcDirty_) RebuildBitmaps();
+    EnsureBitmaps();
     rt_->BeginDraw();
     rt_->SetTransform(kIdentity);
     return true;
@@ -350,14 +392,24 @@ void Renderer::Clear(D2D1_COLOR_F color) {
     if (rt_) rt_->Clear(color);
 }
 
-void Renderer::DrawImage(float effectiveScale, float tx, float ty, int rotation) {
-    if (!rt_ || !bitmap_) return;
+void Renderer::DrawImage(float scale, float tx, float ty, int rotation) {
+    if (!rt_ || scale <= 0.0f) return;
 
-    const D2D1_MATRIX_3X2_F m = MakeImageTransform(static_cast<float>(bmpW_),
-                                                   static_cast<float>(bmpH_), rotation,
-                                                   effectiveScale, tx, ty);
+    const int level = PickLevel(static_cast<float>(docW_) * scale);
+    ID2D1Bitmap* bmp = (level == 0) ? baseBitmap_.Get() : levels_[level].bitmap.Get();
+    if (!bmp) return;
+
+    const UINT bw = (level == 0) ? docW_ : levels_[level].w;
+    const UINT bh = (level == 0) ? docH_ : levels_[level].h;
+    if (bw == 0 || bh == 0) return;
+    drawnLevel_ = level;
+
+    // 这一级的位图比最终显示尺寸大，把比例折算回位图自己的坐标系
+    const float eff = scale * static_cast<float>(docW_) / static_cast<float>(bw);
+    const D2D1_MATRIX_3X2_F m = MakeImageTransform(static_cast<float>(bw), static_cast<float>(bh),
+                                                   rotation, eff, tx, ty);
     rt_->SetTransform(m);
-    rt_->DrawBitmap(bitmap_.Get(), nullptr, 1.0f, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR);
+    rt_->DrawBitmap(bmp, nullptr, 1.0f, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR);
     rt_->SetTransform(kIdentity);
 }
 

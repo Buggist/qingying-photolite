@@ -24,7 +24,6 @@ const wchar_t* kClassName = L"PhotoLiteMain";
 const UINT_PTR kTimerTick = 1;
 const UINT kTickMs = 70;
 
-const ULONGLONG kMipIdleMs = 180;        // 缩放停手多久后生成高质量降采样图
 const int kSlideMs = 4000;
 const ULONGLONG kTooltipDelayMs = 550;   // 悬停多久出提示
 
@@ -50,14 +49,11 @@ struct App {
 
     ComPtr<IWICImagingFactory> wic;
     Renderer renderer;
-    MipBuilder mipBuilder;      // 降采样图在后台线程构建
-    int mipRequestedK = -1;
+    MipChain pyramid;           // 1/2^k 各级降采样图，加载后在后台一次建好
 
     ImageDoc doc;
     ComPtr<IWICFormatConverter> full;
-    ComPtr<IWICFormatConverter> mip;
-    int mipK = 0;
-    int wantMipK = 0;
+    int pyramidLevels = 0;      // 已上传到渲染层的级别数（诊断用）
 
     View view;
     int rotation = 0;
@@ -254,23 +250,11 @@ void ClampView() {
     }
 }
 
-void UpdateWantMip() {
-    int k = 0;
-    const float s = g.view.scale;
-    if (s > 0.0f && s < 1.0f) {
-        k = static_cast<int>(std::lround(-std::log2(static_cast<double>(s))));
-        if (k < 0) k = 0;
-        if (k > 6) k = 6;
-    }
-    g.wantMipK = HasImage() ? k : 0;
-}
-
 void MarkViewChanged() {
     const ULONGLONG now = NowMs();
     g.lastViewChange = now;
     g.lastInput = now;
     g.titleDirty = true;
-    UpdateWantMip();
     Repaint();
 }
 
@@ -330,24 +314,18 @@ void SetZoomAbsolute(float scale) {
     MarkViewChanged();
 }
 
-void ApplyMipIfDue() {
+// 换图后立刻规划整套金字塔：从 1/2 一直到 1/2^8（受体积预算限制）。
+// 之后缩放只是"换用哪一级"，不需要再计算、更不需要等待。
+void SchedulePyramid() {
     if (!HasImage()) return;
-    if (g.wantMipK == g.mipK) return;
+    g.pyramidLevels = 0;
+    g.pyramid.Plan(g.doc.path, g.doc.width, g.doc.height, MipChain::kMaxPlanLevel);
+}
 
-    if (g.wantMipK == 0) {
-        g.mipK = 0;
-        g.mipRequestedK = -1;
-        g.renderer.SetSource(g.full.Get(), nullptr, 0, 0);
-        Repaint();
-        return;
-    }
-
-    if (g.mipRequestedK == g.wantMipK) return;  // 后台正在构建这一级
-
-    const UINT w = static_cast<UINT>(std::max<long>(1, static_cast<long>(g.doc.width) >> g.wantMipK));
-    const UINT h = static_cast<UINT>(std::max<long>(1, static_cast<long>(g.doc.height) >> g.wantMipK));
-    g.mipRequestedK = g.wantMipK;
-    g.mipBuilder.Request(g.doc.path, g.wantMipK, w, h);  // 立即返回，解码在后台线程
+// 交给渲染层的是"全分辨率"这一级；金字塔各级在后台陆续补上
+void SetFullSourceToRenderer() {
+    g.renderer.ClearLevels();
+    g.renderer.SetBaseSource(g.full.Get());
 }
 
 void ClearImage() {
@@ -355,10 +333,10 @@ void ClearImage() {
     g.files.clear();
     g.doc = ImageDoc{};
     g.full.Reset();
-    g.mipBuilder.Cancel();
-    g.mipK = 0;
-    g.wantMipK = 0;
-    g.renderer.SetSource(nullptr, nullptr, 0, 0);
+    g.pyramid.Cancel();
+    g.pyramidLevels = 0;
+    g.renderer.ClearLevels();
+    g.renderer.SetBaseSource(nullptr);
     UpdateTitle();
     Repaint();
 }
@@ -381,10 +359,8 @@ bool LoadCurrent(int idx, bool keepView, bool quiet) {
     g.doc = doc;
     g.full = std::move(pixels);
     g.rotation = doc.initialRotation;
-    g.mipBuilder.Cancel();
-    g.mipK = 0;
-    g.wantMipK = 0;
-    g.renderer.SetSource(g.full.Get(), nullptr, 0, 0);
+    g.pyramid.Cancel();
+    SetFullSourceToRenderer();
 
     if (keepView) {
         ClampView();
@@ -392,6 +368,7 @@ bool LoadCurrent(int idx, bool keepView, bool quiet) {
     } else {
         LayoutFit();
     }
+    SchedulePyramid();
     UpdateTitle();
     Repaint();
     return true;
@@ -537,12 +514,12 @@ void DeleteCurrent() {
 
     const std::wstring path = g.files[g.index];
 
-    // 正在显示的图片持有文件句柄，删之前必须释放解码器
+    // 正在显示的图片持有文件句柄：解码器和后台金字塔的解码器都要先放掉
     g.full.Reset();
-    g.mipBuilder.Cancel();
-    g.mipK = 0;
-    g.wantMipK = 0;
-    g.renderer.SetSource(nullptr, nullptr, 0, 0);
+    g.pyramid.CancelAndWait();
+    g.pyramidLevels = 0;
+    g.renderer.ClearLevels();
+    g.renderer.SetBaseSource(nullptr);
 
     bool removedOk = gSkipRecycle ? false : RecycleFile(path);
     if (!removedOk && !gAutoConfirmDelete) {
@@ -839,12 +816,12 @@ void RenameCurrent() {
     const std::wstring dir = DirNameOf(oldPath);
     const std::wstring newPath = dir.empty() ? newName : (dir + L"\\" + newName);
 
-    // 同样要先放掉文件句柄，否则改名会失败
+    // 同样要先放掉文件句柄（解码器 + 后台金字塔的解码器），否则改名会失败
     g.full.Reset();
-    g.mipBuilder.Cancel();
-    g.mipK = 0;
-    g.wantMipK = 0;
-    g.renderer.SetSource(nullptr, nullptr, 0, 0);
+    g.pyramid.CancelAndWait();
+    g.pyramidLevels = 0;
+    g.renderer.ClearLevels();
+    g.renderer.SetBaseSource(nullptr);
 
     if (!MoveFileW(oldPath.c_str(), newPath.c_str())) {
         const DWORD e = GetLastError();
@@ -882,11 +859,8 @@ void OnPaint() {
     g.renderer.Clear(dark ? D2D1::ColorF(0.0f, 0.0f, 0.0f, 1.0f)
                           : AppBackgroundColor());
 
-    if (g.renderer.HasBitmap() && HasImage()) {
-        float eff = g.view.scale;
-        const UINT bw = g.renderer.BitmapWidth();
-        if (bw > 0) eff = g.view.scale * static_cast<float>(g.doc.width) / static_cast<float>(bw);
-        g.renderer.DrawImage(eff, g.view.tx, g.view.ty, g.rotation);
+    if (g.renderer.HasDrawable() && HasImage()) {
+        g.renderer.DrawImage(g.view.scale, g.view.tx, g.view.ty, g.rotation);
     } else {
         const RECT c = CanvasRect();
         g.renderer.DrawHint(L"把图片拖到这里\n\n或按 Ctrl+O 打开文件", static_cast<float>(c.right),
@@ -1245,7 +1219,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     switch (msg) {
         case WM_CREATE:
             g.hwnd = hwnd;
-            g.mipBuilder.Init(hwnd);
+            g.pyramid.Init(hwnd);
             DragAcceptFiles(hwnd, TRUE);
             // 提权进程也能接收拖放
             ChangeWindowMessageFilterEx(hwnd, WM_DROPFILES, MSGFLT_ALLOW, nullptr);
@@ -1313,28 +1287,25 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         case WM_ERASEBKGND:
             return 1;
 
-        // 后台降采样图完成：只做一次小位图上传
-        case MipBuilder::kReadyMessage: {
-            if (!HasImage() || lp == 0) {
-                g.mipRequestedK = -1;
-                return 0;
-            }
+        // 后台送来一级降采样图：上传成位图，之后缩放就能直接瞬切到它
+        case MipChain::kLevelReady: {
+            if (!HasImage() || lp == 0) return 0;
 
             int level = 0;
             UINT w = 0;
             UINT h = 0;
             std::vector<BYTE> pixels;
-            if (!g.mipBuilder.Take(level, pixels, w, h)) return 0;
+            if (!g.pyramid.Take(level, pixels, w, h)) return 0;
 
-            if (level != g.wantMipK) {   // 期间又缩放过，丢弃这次结果
-                g.mipRequestedK = -1;
-                return 0;
-            }
-            if (g.renderer.SetPixelsSource(std::move(pixels), w, h)) {
-                g.mipK = level;
+            if (g.renderer.SetLevelPixels(level, std::move(pixels), w, h)) {
+                ++g.pyramidLevels;
+                if (gVerbose) {
+                    LogTest(L"pyramid: level " + std::to_wstring(level) + L" ready " +
+                            std::to_wstring(w) + L"x" + std::to_wstring(h) + L" (#" +
+                            std::to_wstring(g.pyramidLevels) + L")");
+                }
                 Repaint();
             }
-            g.mipRequestedK = -1;
             return 0;
         }
 
@@ -1349,10 +1320,6 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 if (g.slideshow && now - g.slideStart >= kSlideMs) {
                     g.slideStart = now;
                     StepImage(1, true);
-                }
-
-                if (HasImage() && g.wantMipK != g.mipK && now - g.lastViewChange >= kMipIdleMs) {
-                    ApplyMipIfDue();
                 }
 
 
@@ -1679,7 +1646,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
 
         case WM_DESTROY:
             KillTimer(hwnd, kTimerTick);
-            g.mipBuilder.Shutdown();
+            g.pyramid.Shutdown();
             DragAcceptFiles(hwnd, FALSE);
             PostQuitMessage(0);
             return 0;
@@ -1897,8 +1864,23 @@ int WINAPI WinMain(HINSTANCE inst, HINSTANCE, LPSTR, int) {
         Repaint();
     }
 
+    // --verbose：把诊断写进 photolite-test.log（正常使用不写）。
+    // 任何非 - 开头的参数都当作要打开的图片/目录，位置不限于第一个。
+    if (argc > 1) {
+        for (int i = 1; i < argc; ++i) {
+            if (_wcsicmp(argv[i], L"--verbose") == 0) {
+                gVerbose = true;
+            }
+        }
+    }
+
     if (argv) {
-        if (argc > 1 && argv[1][0] != L'-') OpenPath(argv[1]);
+        for (int i = 1; i < argc; ++i) {
+            if (argv[i][0] != L'-') {
+                OpenPath(argv[i]);
+                break;
+            }
+        }
         LocalFree(argv);
         argv = nullptr;
     }

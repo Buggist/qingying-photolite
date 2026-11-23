@@ -39,19 +39,22 @@ public:
     bool Resize(UINT width, UINT height);
     void DiscardDevice();
 
-    // 设置绘制来源：base 为全分辨率，mip 为可选的降采样副本
-    void SetSource(IWICBitmapSource* base, IWICBitmapSource* mip, UINT mipW, UINT mipH);
-    // 直接用已解码好的 32bppPBGRA 像素建位图（后台降采样图走这条路，避免 UI 线程解码）
-    bool SetPixelsSource(std::vector<BYTE>&& pixels, UINT width, UINT height);
-    void InvalidateBitmaps();
+    // ---- 图像来源 ----
+    // 0 级 = 全分辨率（WIC 解码器）；1..kMaxMipLevel = 后台预生成的 1/2^k 级。
+    // DrawImage 会按当前缩放自动挑"分辨率刚好够用"的那一级，调用方不必自己折算比例。
+    void SetBaseSource(IWICBitmapSource* base);
+    void SetDocumentSize(UINT width, UINT height);   // 没有 0 级像素时给出文档尺寸（自检用）
+    bool SetLevelPixels(int level, std::vector<BYTE>&& pixels, UINT width, UINT height);
+    void ClearLevels();
 
-    bool HasBitmap() const { return static_cast<bool>(bitmap_); }
-    UINT BitmapWidth() const { return bmpW_; }
-    UINT BitmapHeight() const { return bmpH_; }
+    bool HasDrawable() const;
+    int LastDrawnLevel() const { return drawnLevel_; }
+    UINT LevelWidth(int level) const;
+    void InvalidateBitmaps();
 
     bool Begin();
     void Clear(D2D1_COLOR_F color);
-    void DrawImage(float effectiveScale, float tx, float ty, int rotation);
+    void DrawImage(float scale, float tx, float ty, int rotation);
     void DrawHint(const std::wstring& text, float width, float height);
     HRESULT End();
 
@@ -78,9 +81,12 @@ public:
 
 private:
     bool EnsureDevice();
-    bool RebuildBitmaps();
+    bool EnsureBitmaps();
     bool EnsureBrush();
     void RecreateTextFormats();
+
+    // 每个显示比例该用哪一级：在所有"宽度还够用"的级别里挑分辨率最低的那级
+    int PickLevel(float needWidth) const;
 
     HWND hwnd_ = nullptr;
     float uiScale_ = 1.0f;
@@ -98,19 +104,24 @@ private:
     ComPtr<IDWriteTextFormat> fmtTip_;
     ComPtr<IDWriteTextFormat> fmtHint_;
 
-    ComPtr<IWICBitmapSource> srcBase_;
-    ComPtr<IWICBitmapSource> srcMip_;
-    UINT srcMipW_ = 0;
-    UINT srcMipH_ = 0;
-    bool srcDirty_ = true;
+    static constexpr int kMaxMipLevel = 8;
 
-    ComPtr<ID2D1Bitmap> bitmap_;
-    UINT bmpW_ = 0;
-    UINT bmpH_ = 0;
+    struct Level {
+        std::vector<BYTE> pixels;      // 保留一份像素，设备丢失后据此重建位图
+        ComPtr<ID2D1Bitmap> bitmap;
+        UINT w = 0;
+        UINT h = 0;
+    };
 
-    // 像素级来源（后台降采样图）；设备丢失后用它重建位图
-    std::vector<BYTE> pixelSource_;
-    UINT pixelW_ = 0;
-    UINT pixelH_ = 0;
+    // 0 级：全分辨率
+    ComPtr<IWICBitmapSource> baseSrc_;
+    ComPtr<ID2D1Bitmap> baseBitmap_;
+    bool baseDirty_ = true;
 
+    // 文档像素尺寸（各级宽度、命中级别都以它为基准）
+    UINT docW_ = 0;
+    UINT docH_ = 0;
+
+    Level levels_[kMaxMipLevel + 1];
+    int drawnLevel_ = 0;
 };

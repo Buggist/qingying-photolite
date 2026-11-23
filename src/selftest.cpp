@@ -136,10 +136,10 @@ int RunSelfTest(const std::wstring& inPath, const std::wstring& outPath, int can
         return 7;
     }
     ComPtr<IWICFormatConverter> mipConv;
-    renderer.SetSource(pixels.Get(), nullptr, 0, 0);
+    renderer.SetBaseSource(pixels.Get());
 
-    // 可选：强制走缩放副本路径，验证 mip 的缩放折算是否正确
-    float drawScale = scale;
+    // 可选：额外给一级降采样图，验证"按比例挑级 + 折算回位图坐标"是否正确
+    int mipLevel = 0;
     double mipMs = 0.0;
     double setSourceMs = 0.0;
     if (mipK > 0 && mipK < 8) {
@@ -149,10 +149,16 @@ int RunSelfTest(const std::wstring& inPath, const std::wstring& outPath, int can
         const bool mipOk = ScaleImage(wic.Get(), pixels.Get(), mw, mh, mipConv);
         mipMs = static_cast<double>(ms(now() - tMip));
         if (mipOk) {
+            std::vector<BYTE> levelPixels(static_cast<size_t>(mw) * 4u * mh);
             const LONGLONG tSrc = now();
-            renderer.SetSource(pixels.Get(), mipConv.Get(), mw, mh);
+            const HRESULT cpHr = mipConv->CopyPixels(nullptr, mw * 4u,
+                                                     static_cast<UINT>(levelPixels.size()),
+                                                     levelPixels.data());
             setSourceMs = static_cast<double>(ms(now() - tSrc));
-            drawScale = scale * static_cast<float>(doc.width) / static_cast<float>(mw);
+            if (SUCCEEDED(cpHr) &&
+                renderer.SetLevelPixels(mipK, std::move(levelPixels), mw, mh)) {
+                mipLevel = mipK;
+            }
         }
     }
 
@@ -161,11 +167,17 @@ int RunSelfTest(const std::wstring& inPath, const std::wstring& outPath, int can
     HRESULT hr = E_FAIL;
     if (drawn) {
         renderer.Clear(D2D1::ColorF(0.0f, 0.0f, 0.0f, 1.0f));
-        renderer.DrawImage(drawScale, tx, ty, rotationDeg);
+        renderer.DrawImage(scale, tx, ty, rotationDeg);
 
       hr = renderer.End();
     }
     const double renderMs = ms(now() - t2);
+
+    // 实际用了哪一级、折算后的比例是多少（由渲染层按显示尺寸自己决定）
+    const int usedLevel = renderer.LastDrawnLevel();
+    const UINT usedW = renderer.LevelWidth(usedLevel);
+    const float drawScale =
+        (usedW > 0) ? scale * static_cast<float>(doc.width) / static_cast<float>(usedW) : scale;
 
     if (!drawn || FAILED(hr)) {
         emit(L"result=fail\nreason=render failed 0x%08lx\n", static_cast<unsigned long>(hr));
@@ -186,6 +198,7 @@ int RunSelfTest(const std::wstring& inPath, const std::wstring& outPath, int can
     emit(L"canvas=%dx%d\n", canvasW, canvasH);
     emit(L"scale=%.4f\n", static_cast<double>(scale));
     emit(L"mipK=%d\n", mipK);
+    emit(L"mipLevelReady=%d\n", mipLevel);
     emit(L"mipMs=%.2f\n", mipMs);
     emit(L"setSourceMs=%.2f\n", setSourceMs);
     emit(L"drawScale=%.4f\n", static_cast<double>(drawScale));
@@ -341,7 +354,7 @@ int RunUiTest(const std::wstring& imagePath, const std::wstring& outPath, int ca
     }
     chk.add(iconsFit, L"tool_buttons_big_enough_for_icons");
 
-    if (hasImage) renderer.SetSource(pixels.Get(), nullptr, 0, 0);
+    if (hasImage) renderer.SetBaseSource(pixels.Get());
 
     UiModel model;
     model.fullscreen = fullscreen;
@@ -490,7 +503,7 @@ int RunBench(const std::wstring& imagePath, const std::wstring& reportPath, int 
     }
     const LONGLONG tDecoded = now();
 
-    renderer.SetSource(pixels.Get(), nullptr, 0, 0);
+    renderer.SetBaseSource(pixels.Get());
 
     const float iw = static_cast<float>(doc.width);
     const float ih = static_cast<float>(doc.height);
