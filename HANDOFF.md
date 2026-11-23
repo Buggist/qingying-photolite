@@ -1,0 +1,83 @@
+# PhotoLite 项目交接（HANDOFF）
+
+> 给下一个接手的人 / 会话。状态变迁写 `../WORKSPACE-STATE.md`，这里只放长期成立的东西。
+
+## 目标
+
+替代 Windows 旧版「照片查看器」（`C:\Program Files\Windows Photo Viewer\PhotoViewer.dll`，宿主 rundll32）：
+同等轻快、开源、可扩展。**轻巧迅速**是一级指标，体积与首帧耗时是验收数据。
+
+## 现状（0.1 内核）
+
+`bin\PhotoLite.exe` 约 290 KB，已能看图/缩放/平移/旋转/翻页/全屏/幻灯片/删除/重命名/拖放。
+尚未做过真实窗口交互测试（桌宠未运行，仅做了离屏与隐藏窗口验证）——**首次人工验证要重点测**：
+拖放、滚轮缩放手感、全屏切换、删除后文件占用、DPI 缩放。
+
+## 架构
+
+| 文件 | 职责 |
+|---|---|
+| `src/common.h` | 头文件集合、`ComPtr`（最小 COM 智能指针，不用 ATL/WRL） |
+| `src/image.cpp` | WIC 解码 → 32bppPBGRA、EXIF 0x0112 方向、目录枚举（`StrCmpLogicalW` 自然排序）、Fant 降采样 |
+| `src/render.cpp` | Direct2D 渲染：HwndRenderTarget / 离屏目标、位图创建、图像变换、DirectWrite 叠加层 |
+| `src/main.cpp` | 窗口过程、输入处理、视图状态、文件操作、全屏、拖放、重命名对话框 |
+| `src/selftest.cpp` | `--selftest`（离屏渲染成 PNG）与 `--bench`（隐藏窗口首帧计时） |
+
+关键设计：
+
+- **双渲染目标**：`Renderer` 持有 `ID2D1RenderTarget`（基类）+ `ID2D1HwndRenderTarget`（窗口专用，用于 Resize）。
+  离屏时用 `AttachTarget()` 挂外部目标，自检走和正式界面**完全相同**的绘制代码（含叠加层）。
+- **变换**：`MakeImageTransform()` 用行向量矩阵组合 `T·R·T·S·T`，rotation 与 scale 解耦；
+  旋转 90/270 时用交换后的包围盒尺寸。自检与正式界面共用这一个函数，避免两套几何。
+- **mipmap**：缩小时按 `k = round(-log2(scale))` 生成 `1/2^k` 的降采样位图（WIC Fant），
+  绘制时 `eff = scale * doc.width / bitmapWidth`。mip 只在**缩放停手 180ms 后**生成，避免拖动时反复重采样。
+- **DPI**：`SetDpi(96)` 让 1 DIP = 1 物理像素，所有几何直接用像素；只在字体大小上乘 `dpi/96`。
+- **透明通道**：解码为 32bppPBGRA（预乘），Direct2D 直接可用；背景黑场。
+
+## 环境与构建
+
+- 编译器：`C:\Programming\mingw64`（g++ 13.2.0 / GNU Make / windres）。本机**没有** MSVC、.NET SDK、Rust。
+- `build.bat` 是唯一构建入口，产物 `bin\PhotoLite.exe`。
+- 静态链接 `-static -static-libgcc -static-libstdc++ -Wl,--gc-sections -s`。
+
+## 踩过的坑（都验证过，别再重复踩）
+
+1. **`build.bat` 必须 CRLF 换行**。write 工具默认写 LF，cmd 会把批处理解析成碎片（表现为 `'dres.exe' 不是内部命令`）。
+   `.bat` 里用 `chcp 65001` 显示中文。
+2. **带中文的 `.ps1` 必须带 BOM**（UTF-8 with BOM）。PowerShell 5.1 会按 ANSI 读无 BOM 文件，导致解析错误。
+   本机没有 `pwsh`，调用要写 `%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe`。
+3. **`Start-Process -Wait` 固定多出约 1000ms**（连 `cmd /c exit` 都一样），不能用来测启动耗时。
+   用 `[System.Diagnostics.Process]::Start` + `WaitForExit`，并且**必须设 `WorkingDirectory`**，
+   否则相对路径解析不到、程序秒退（曾误判成「进程只活 16ms」）。
+4. **MinGW 的 `libdwrite.a` 不导出 `IID_IDWriteFactory`**，链接会报 undefined reference。
+   在 `render.cpp` / `selftest.cpp` 各自定义了 `kIID_IDWriteFactory`（值 `b859ee5a-d838-4b5b-a2e8-1adc7d93db48`）。
+5. **WIC 解码器持有文件句柄**：删除/重命名当前显示的图片会失败（共享冲突）。
+   必须先 `g.full.Reset(); renderer.SetSource(nullptr,...)` 放手，操作失败再 `LoadCurrent()` 恢复。
+6. **Direct2D 的 `DrawBitmap` 只有 NEAREST / LINEAR 两种插值**，没有 cubic。
+   高质量缩小靠 WIC 预降采样解决，不要指望 `DrawBitmap` 参数。
+7. **`GetProcessTimes` 的运行中“退出时间”不可用**（返回 0 或垃圾），算进程寿命要用 `GetSystemTimeAsFileTime - 创建时间`。
+8. 探针程序在 `tests/probe.cpp`：一次性验证 D2D/DWrite/WIC 接口与 GUID 链接是否可用，改渲染层前可先跑它。
+
+## 性能数据（本机，隐藏窗口路径，3 次）
+
+| 图片 | 首帧（进程内） | 进程创建→首帧 |
+|---|---|---|
+| 320×240 BMP | 126–131 ms | 136–151 ms |
+| 1200×800 PNG | 125–142 ms | 135–153 ms |
+| 6000×4000 JPEG | 227–251 ms | 248–391 ms |
+
+拆解：`rendererInit` ≈ 2.6 ms、解码 ≈ 2–4 ms，**其余几乎全是首次创建 D3D/D2D 设备的固定开销（约 100–120 ms）**。
+大图额外 ~100 ms 来自 96 MB 位图上传。
+
+已做：`D2D1_PRESENT_OPTIONS_IMMEDIATELY`（不等垂直同步）。
+待做优化：大图在「适应窗口」时直接用 mip 建位图，可省掉 ~100 ms 上传；
+以及和原版照片查看器做同条件对比（需要人工窗口测试）。
+
+## 待办
+
+- [ ] 真实窗口人工测试（拖放、手感、全屏、DPI、删除占用）
+- [ ] 大图首帧优化（先建 mip 再建全尺寸）
+- [ ] 与原版并排对比启动耗时与内存占用
+- [ ] 用户想加的功能（当前只提了拖拽打开，已实现）
+- [ ] 可选：接管文件关联（带一键还原）
+- [ ] 可选：GIF 动画、多页 TIFF、EXIF 信息面板
