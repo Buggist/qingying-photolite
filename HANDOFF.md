@@ -12,7 +12,7 @@
 `bin\PhotoLite.exe` 约 348 KB，已能看图/缩放/平移/旋转/翻页/全屏/幻灯片/删除/重命名/拖放。
 真实窗口交互已实测（见下节“已实测通过的项”），拖放、缩放、全屏、翻页、删除、重命名全部通过。
 DPI：布局、字号、重命名对话框几何在 96/120/144/192 下都有**数值**验证（`--uitest` / `--test-dpi`），
-但开发机只有 100% 单屏，**还没在真实 125%/150% 显示器上肉眼过一遍**。
+并在**真机 125%/150%**（临时改系统缩放）上肉眼过了窗口、全屏、对话框和运行中切换，全部正常。
 
 ## 架构
 
@@ -108,6 +108,20 @@ DPI：布局、字号、重命名对话框几何在 96/120/144/192 下都有**�
   菜单文字宽 38→58→77、适应窗口比例 8%→12%→17%，换屏后视图被重新钳制且不越界；
   同一缩放下重命名对话框 466×159 → 696×235 → 926×311，输入框 424×26 → 636×39 → 848×52。
 
+## 已实测通过的项（2026-11-24，真机高 DPI）
+
+把系统缩放临时改成 150% / 125% 后实测（测完已还原成 100%，见本节末尾“怎么改、怎么还原”）：
+
+- **150%**：窗口 `GetDpiForWindow=144`，菜单条 33px、底栏行 81px、胶囊 66px；
+  重命名对话框实测 **696×235**——与 `--test-dpi 144` 的预测值**完全一致**（这条最有价值：
+  说明离屏/进程内验证确实能替代真机）；`F2` 改名全流程照样通过（`RESULT=ok`）；
+  `F11` 全屏在 2560×1440 下黑底铺满、底栏按 1.5 倍正常显示。
+- **运行中切换 150% → 125% → 150%**（应用不退出）：窗口 1000×432 → 833×360 → 1000×432，
+  `GetDpiForWindow` 144 → 120 → 144，标题栏/菜单/底栏/视图全部跟着重排，按 `0` 重新适应窗口
+  得到的比例与当前画布一致（没有残留错位）。
+- **还原**：`SystemParametersInfo(SPI_SETLOGICALDPIOVERRIDE, 0)` 立刻生效回到 96 DPI，
+  注册表 `PerMonitorSettings\*\DpiValue` 与实测前的备份逐项一致。
+
 ## 性能数据（本机，隐藏窗口路径，3 次）
 
 | 图片 | 首帧（进程内） | 进程创建→首帧 |
@@ -128,7 +142,7 @@ DPI：布局、字号、重命名对话框几何在 96/120/144/192 下都有**�
 - [x] 真实窗口人工测试（拖放、缩放、全屏、翻页、删除占用）
 - [x] 重命名对话框的交互实测（F2）：`tools\test-rename.ps1`，取消/提交两条路径都过
 - [x] DPI：布局与字号在 96/120/144/192 的数值验证（`--uitest` 的 DPI 参数、`--test-dpi`）
-- [ ] 在真机 125%/150% 显示器上肉眼看一遍（需要有那种屏的机器，或临时改系统缩放）
+- [x] 真机 125% / 150% 实测（含运行中切换与还原，见上节）
 - [ ] 大图首帧优化（适应窗口时先建 mip 再建全尺寸，可省约 100ms）
 - [ ] 与原版照片查看器做同条件启动耗时 / 内存对比（需窗口可见）
 - [ ] 用户想加的功能（当前只提了拖拽打开，已实现）
@@ -191,6 +205,23 @@ bin\PhotoLite.exe --uitest tests\images\big.jpg tests\out\u.png 1100 760 0 1.5
 :: 进程内投递 WM_DPICHANGED（带建议矩形），把前后几何写进 photolite-test.log
 bin\PhotoLite.exe --test-dpi 144 tests\images\big.jpg
 ```
+
+### 真的要改系统缩放时（2026-11-24 实测的可行做法）
+
+1. **只能通过「设置 → 显示 → 缩放」的 combobox 改**（UI Automation 可以点）：
+   `SystemSettings_Display_Scaling_ItemSizeOverride_ComboBox` → `ExpandCollapsePattern.Expand()`
+   → 找 `ListItem` 名等于目标值（注意 **100% 显示成“100% (推荐)”**，用 `^\d{3}%$` 精确匹配会漏）
+   → `SelectionItemPattern.Select()`，**立即生效**，新窗口的 `GetDpiForWindow` 马上变。
+2. **直接写注册表 `HKCU\Control Panel\Desktop\PerMonitorSettings\<monitor>\DpiValue`
+   不会生效**（`DpiValue`: 0=100%、1=125%、2=150%，我们实测 150% 时写的是 2）。
+   写完还要广播 `WM_SETTINGCHANGE` 也没用，必须让 shell 自己重新应用。
+3. **还原用 `SystemParametersInfo(SPI_SETLOGICALDPIOVERRIDE, 0, NULL, SPIF_UPDATEINIFILE|SPIF_SENDCHANGE)`**：
+   这条会立刻应用回 100%（实测新窗口立刻回到 96 DPI）；只改注册表那条路走不通。
+4. **截图/量窗口必须先把当前线程设成 Per-Monitor-V2**：
+   `SetThreadDpiAwarenessContext((IntPtr)(-4))`。否则 PowerShell 进程是 system-DPI-aware，
+   `GetWindowRect` / `Screen.Bounds` / `CopyFromScreen` 全是**虚拟化后**的坐标
+   （2560 宽的屏会报成 1707，截图也只有 1/1.5 的画面）。
+5. 记好原始状态：`PerMonitorSettings` 下每个键的 `DpiValue` 先抄一遍，测完逐项对回去。
 
 ## 底栏配色为什么用"采屏幕像素"
 
