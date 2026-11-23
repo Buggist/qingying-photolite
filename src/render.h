@@ -27,6 +27,9 @@ struct Overlay {
 D2D1_MATRIX_3X2_F MakeImageTransform(float bmpW, float bmpH, int rotation, float scale, float tx,
                                      float ty);
 
+// 原版照片查看器的背景色（#EEF3FA，从截图上取色得到）
+D2D1_COLOR_F AppBackgroundColor();
+
 enum class UiFont { Menu, Tip, Hint };
 
 class Renderer {

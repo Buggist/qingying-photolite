@@ -163,7 +163,7 @@ void UpdateLayout() {
     const float s = (g.dpi > 0) ? static_cast<float>(g.dpi) / 96.0f : 1.0f;
     const float wFile = g.renderer.MeasureText(L"文件(F)", UiFont::Menu);
     const float wOpen = g.renderer.MeasureText(L"打开(O)", UiFont::Menu);
-    g.layout = ComputeLayout(rc.right - rc.left, rc.bottom - rc.top, s, g.fullscreen, wFile, wOpen);
+    g.layout = ComputeLayout(rc.right - rc.left, rc.bottom - rc.top, s, g.fullscreen, g.slideshow, wFile, wOpen);
 }
 
 void RefreshUiModel() {
@@ -699,21 +699,11 @@ void RenameCurrent() {
 
 // ---------- 绘制 ----------
 
-float ToolbarTarget() {
-    // 幻灯片/全屏时只在鼠标活动时露出工具条；窗口态也一样自动淡出
-    if (g.menuOpen) return 1.0f;
-    if (g.dragging) return 1.0f;
-    if (g.ui.hoverBtn >= 0) return 1.0f;
-    const ULONGLONG idle = NowMs() - g.lastMouseMove;
-    return (idle < kOverlayIdleMs) ? 1.0f : 0.0f;
-}
-
 void OnPaint() {
     PAINTSTRUCT ps;
     BeginPaint(g.hwnd, &ps);
 
     RefreshUiModel();
-    g.ui.toolbarAlpha = g.ui.toolbarAlpha;  // 由定时器驱动
 
     if (!g.renderer.Begin()) {
         EndPaint(g.hwnd, &ps);
@@ -722,7 +712,7 @@ void OnPaint() {
 
     const bool dark = g.fullscreen || g.slideshow;
     g.renderer.Clear(dark ? D2D1::ColorF(0.0f, 0.0f, 0.0f, 1.0f)
-                          : D2D1::ColorF(1.0f, 1.0f, 1.0f, 1.0f));
+                          : AppBackgroundColor());
 
     if (g.renderer.HasBitmap() && HasImage()) {
         float eff = g.view.scale;
@@ -962,6 +952,19 @@ void HandleMenuCommand(UINT cmd) {
     }
 }
 
+void ToggleSlideshow() {
+    if (!HasImage()) return;
+    g.slideshow = !g.slideshow;
+    g.slideStart = NowMs();
+    UpdateLayout();
+    if (g.view.fitMode) {
+        LayoutFit();
+    } else {
+        ClampView();
+        MarkViewChanged();
+    }
+    Repaint();
+}
 // 工具条按钮动作
 void RunToolButton(int btn) {
     switch (static_cast<ToolBtn>(btn)) {
@@ -977,11 +980,7 @@ void RunToolButton(int btn) {
         case ToolBtn::Prev: StepImage(-1, false); break;
         case ToolBtn::Next: StepImage(1, false); break;
         case ToolBtn::Play:
-            if (HasImage()) {
-                g.slideshow = !g.slideshow;
-                g.slideStart = NowMs();
-                Repaint();
-            }
+            ToggleSlideshow();
             break;
         case ToolBtn::RotCCW:
         case ToolBtn::RotCW:
@@ -1129,21 +1128,10 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                     ApplyMipIfDue();
                 }
 
-                // 工具条淡入淡出
-                const float target = ToolbarTarget();
-                if (std::fabs(target - g.ui.toolbarAlpha) > 0.02f) {
-                    g.ui.toolbarAlpha += (target > g.ui.toolbarAlpha) ? 0.18f : -0.18f;
-                    if (g.ui.toolbarAlpha < 0.0f) g.ui.toolbarAlpha = 0.0f;
-                    if (g.ui.toolbarAlpha > 1.0f) g.ui.toolbarAlpha = 1.0f;
-                    Repaint();
-                } else if (g.ui.toolbarAlpha != target) {
-                    g.ui.toolbarAlpha = target;
-                    Repaint();
-                }
 
                 // 悬停提示延迟出现
                 int tip = -1;
-                if (g.ui.hoverBtn >= 0 && g.ui.toolbarAlpha > 0.5f &&
+                if (g.ui.hoverBtn >= 0 &&
                     now - g.hoverSince >= kTooltipDelayMs) {
                     tip = g.ui.hoverBtn;
                 }
@@ -1185,7 +1173,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
 
             // 工具条
             const int btn = HitTestToolbar(g.layout, mx, my);
-            if (btn >= 0 && g.ui.toolbarAlpha > 0.5f) {
+            if (btn >= 0) {
                 bool enabled = true;
                 if (static_cast<ToolBtn>(btn) == ToolBtn::Prev) enabled = g.ui.canPrev;
                 if (static_cast<ToolBtn>(btn) == ToolBtn::Next) enabled = g.ui.canNext;
@@ -1259,7 +1247,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
 
             const int menuHit = HitTestMenuBar(g.layout, mx, my);
             int btnHit = -1;
-            if (menuHit < 0 && g.ui.toolbarAlpha > 0.3f) {
+            if (menuHit < 0) {
                 btnHit = HitTestToolbar(g.layout, mx, my);
             }
 
@@ -1274,7 +1262,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 g.ui.tipBtn = -1;
                 changed = true;
             }
-            if (changed || g.ui.toolbarAlpha < 1.0f) Repaint();
+            if (changed) Repaint();
             return 0;
         }
 
@@ -1309,8 +1297,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 GetCursorPos(&pt);
                 ScreenToClient(hwnd, &pt);
                 const bool overChrome = HitTestMenuBar(g.layout, pt.x, pt.y) >= 0 ||
-                                        (g.ui.toolbarAlpha > 0.3f &&
-                                         HitTestToolbar(g.layout, pt.x, pt.y) >= 0);
+                                        HitTestToolbar(g.layout, pt.x, pt.y) >= 0;
                 if (overChrome) {
                     SetCursor(LoadCursorW(nullptr, IDC_ARROW));
                 } else {
@@ -1421,11 +1408,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                     return 0;
 
                 case VK_F5:
-                    if (HasImage()) {
-                        g.slideshow = !g.slideshow;
-                        g.slideStart = NowMs();
-                        Repaint();
-                    }
+                    ToggleSlideshow();
                     return 0;
 
                 case VK_F1:

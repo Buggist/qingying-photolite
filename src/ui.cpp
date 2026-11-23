@@ -6,17 +6,18 @@ namespace {
 
 constexpr float kMenuBarH = 22.0f;    // 96 DPI 下的菜单条高度
 constexpr float kToolbarH = 44.0f;    // 工具条高度
+constexpr float kToolbarRowH = 64.0f; // 工具条独占的底部行高（上下留白）
 constexpr float kToolbarBtn = 32.0f;  // 普通按钮宽度
 constexpr float kToolbarCenter = 50.0f;
 constexpr float kToolbarGap = 3.0f;
 constexpr float kToolbarPad = 10.0f;
-constexpr float kToolbarBottom = 20.0f;
 constexpr float kMenuItemPadX = 10.0f;
 constexpr float kHelpBtnW = 20.0f;
 
 }  // namespace
 
-UiLayout ComputeLayout(int clientW, int clientH, float scale, bool fullscreen, float fileW, float openW) {
+UiLayout ComputeLayout(int clientW, int clientH, float scale, bool fullscreen, bool slideshow,
+                       float fileW, float openW) {
     UiLayout layout;
     layout.scale = scale > 0.0f ? scale : 1.0f;
 
@@ -24,13 +25,13 @@ UiLayout ComputeLayout(int clientW, int clientH, float scale, bool fullscreen, f
     const float cw = static_cast<float>(clientW);
     const float ch = static_cast<float>(clientH);
 
+    float top = 0.0f;
     if (!fullscreen) {
         const float menuH = kMenuBarH * s;
+        top = menuH;
         layout.hasMenuBar = true;
         layout.menuBar = RECT{0, 0, static_cast<LONG>(std::lround(cw)),
                               static_cast<LONG>(std::lround(menuH))};
-        layout.canvas = RECT{0, static_cast<LONG>(std::lround(menuH)),
-                             static_cast<LONG>(std::lround(cw)), static_cast<LONG>(std::lround(ch))};
 
         float x = 0.0f;
         const float padX = kMenuItemPadX * s;
@@ -43,10 +44,19 @@ UiLayout ComputeLayout(int clientW, int clientH, float scale, bool fullscreen, f
         layout.helpBtn = D2D1::RectF(hx, (menuH - hb) * 0.5f, hx + hb, (menuH + hb) * 0.5f);
     } else {
         layout.hasMenuBar = false;
-        layout.canvas = RECT{0, 0, static_cast<LONG>(std::lround(cw)), static_cast<LONG>(std::lround(ch))};
     }
 
-    // 浮动工具条：水平居中，距底边固定距离
+    // 底部工具条独占一行；幻灯片时让出整屏
+    const float rowH = slideshow ? 0.0f : kToolbarRowH * s;
+    layout.hasToolbarRow = rowH > 0.0f;
+
+    const float canvasBottom = ch - rowH;
+    layout.canvas = RECT{0, static_cast<LONG>(std::lround(top)), static_cast<LONG>(std::lround(cw)),
+                         static_cast<LONG>(std::lround(canvasBottom))};
+    layout.toolbarRow = RECT{0, static_cast<LONG>(std::lround(canvasBottom)),
+                             static_cast<LONG>(std::lround(cw)), static_cast<LONG>(std::lround(ch))};
+
+    // 胶囊在行内水平居中、垂直居中
     const float barH = kToolbarH * s;
     const float btn = kToolbarBtn * s;
     const float center = kToolbarCenter * s;
@@ -57,12 +67,12 @@ UiLayout ComputeLayout(int clientW, int clientH, float scale, bool fullscreen, f
     float total = pad * 2.0f + center + btn * static_cast<float>(count - 1) +
                   gap * static_cast<float>(count - 1);
     const float left = (cw - total) * 0.5f;
-    const float top = ch - kToolbarBottom * s - barH;
+    const float barTop = canvasBottom + (rowH - barH) * 0.5f;
 
-    layout.toolbar = D2D1::RectF(left, top, left + total, top + barH);
+    layout.toolbar = D2D1::RectF(left, barTop, left + total, barTop + barH);
 
     float x = left + pad;
-    const float cy = top + barH * 0.5f;
+    const float cy = barTop + barH * 0.5f;
     for (int i = 0; i < count; ++i) {
         const float w = (i == static_cast<int>(ToolBtn::Play)) ? center : btn;
         layout.buttons[i] = D2D1::RectF(x, cy - w * 0.5f, x + w, cy + w * 0.5f);

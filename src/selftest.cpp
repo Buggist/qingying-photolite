@@ -247,7 +247,7 @@ int RunUiTest(const std::wstring& imagePath, const std::wstring& outPath, int ca
     const bool fullscreen = (mode == 1);
     const float s = 1.0f;
 
-    UiLayout layout = ComputeLayout(canvasW, canvasH, s, fullscreen,
+    UiLayout layout = ComputeLayout(canvasW, canvasH, s, fullscreen, false,
                                     renderer.MeasureText(L"文件(F)", UiFont::Menu),
                                     renderer.MeasureText(L"打开(O)", UiFont::Menu));
 
@@ -267,8 +267,7 @@ int RunUiTest(const std::wstring& imagePath, const std::wstring& outPath, int ca
 
     if (!renderer.Begin()) return 7;
 
-    renderer.Clear(fullscreen ? D2D1::ColorF(0.0f, 0.0f, 0.0f, 1.0f)
-                              : D2D1::ColorF(1.0f, 1.0f, 1.0f, 1.0f));
+    renderer.Clear(fullscreen ? D2D1::ColorF(0.0f, 0.0f, 0.0f, 1.0f) : AppBackgroundColor());
 
     if (hasImage) {
         const float cw = static_cast<float>(layout.canvas.right - layout.canvas.left);

@@ -76,6 +76,10 @@ D2D1_RECT_F Inflate(const D2D1_RECT_F& r, float d) {
 
 }  // namespace
 
+D2D1_COLOR_F AppBackgroundColor() {
+    // #EEF3FA —— 原版照片查看器的画布底色，不是纯白
+    return Rgba(238.0f / 255.0f, 243.0f / 255.0f, 250.0f / 255.0f, 1.0f);
+}
 D2D1_MATRIX_3X2_F MakeImageTransform(float bmpW, float bmpH, int rotation, float scale, float tx,
                                      float ty) {
     const bool swap = (rotation % 180) != 0;
@@ -626,8 +630,8 @@ void Renderer::DrawMenuBar(const UiModel& ui, const UiLayout& layout) {
     const float bottom = static_cast<float>(layout.menuBar.bottom);
     const float right = static_cast<float>(layout.menuBar.right);
 
-    FillRectF(D2D1::RectF(0.0f, 0.0f, right, bottom), Rgba(1.0f, 1.0f, 1.0f, 1.0f));
-    DrawLineF(0.0f, bottom - 1.0f, right, bottom - 1.0f, 1.0f, Rgba(0.86f, 0.86f, 0.86f, 1.0f));
+    FillRectF(D2D1::RectF(0.0f, 0.0f, right, bottom), AppBackgroundColor());
+    DrawLineF(0.0f, bottom - 1.0f, right, bottom - 1.0f, 1.0f, Rgba(0.82f, 0.85f, 0.89f, 1.0f));
 
     const D2D1_COLOR_F textColor = Rgba(0.12f, 0.12f, 0.12f, 1.0f);
     const D2D1_COLOR_F hoverBg = Rgba(0.53f, 0.70f, 0.88f, 0.30f);
@@ -653,14 +657,13 @@ void Renderer::DrawMenuBar(const UiModel& ui, const UiLayout& layout) {
 void Renderer::DrawToolBar(const UiModel& ui, const UiLayout& layout) {
     if (!rt_ || !brush_) return;
 
-    const float a = ui.toolbarAlpha;
-    if (a <= 0.01f) return;
+    const float a = 1.0f;   // 常驻显示，不做淡入淡出
 
     const float s = layout.scale;
     const D2D1_RECT_F& bar = layout.toolbar;
     const float barH = bar.bottom - bar.top;
 
-    FillRoundRectF(bar, barH * 0.5f, Rgba(0.10f, 0.10f, 0.11f, 0.86f * a));
+    FillRoundRectF(bar, barH * 0.5f, Rgba(0.235f, 0.235f, 0.243f, 1.0f));
 
     for (int i = 0; i < static_cast<int>(ToolBtn::Count); ++i) {
         bool enabled = true;

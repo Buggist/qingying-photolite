@@ -39,9 +39,11 @@ struct UiModel {
 struct UiLayout {
     float scale = 1.0f;
     bool hasMenuBar = false;
+    bool hasToolbarRow = false;
 
     RECT menuBar{};
     RECT canvas{};
+    RECT toolbarRow{};
 
     D2D1_RECT_F fileItem{};
     D2D1_RECT_F openItem{};
@@ -52,7 +54,9 @@ struct UiLayout {
 };
 
 // fileW/openW 是菜单文字实测宽度（由渲染层测量后传入）
-UiLayout ComputeLayout(int clientW, int clientH, float scale, bool fullscreen, float fileW, float openW);
+// 工具条独占底部一行，不覆盖图片；幻灯片时不占行
+UiLayout ComputeLayout(int clientW, int clientH, float scale, bool fullscreen, bool slideshow,
+                       float fileW, float openW);
 
 // 返回 ToolBtn 或 -1
 int HitTestToolbar(const UiLayout& layout, int x, int y);
