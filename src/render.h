@@ -41,6 +41,8 @@ public:
 
     // 设置绘制来源：base 为全分辨率，mip 为可选的降采样副本
     void SetSource(IWICBitmapSource* base, IWICBitmapSource* mip, UINT mipW, UINT mipH);
+    // 直接用已解码好的 32bppPBGRA 像素建位图（后台降采样图走这条路，避免 UI 线程解码）
+    bool SetPixelsSource(std::vector<BYTE>&& pixels, UINT width, UINT height);
     void InvalidateBitmaps();
 
     bool HasBitmap() const { return static_cast<bool>(bitmap_); }
@@ -105,5 +107,10 @@ private:
     ComPtr<ID2D1Bitmap> bitmap_;
     UINT bmpW_ = 0;
     UINT bmpH_ = 0;
+
+    // 像素级来源（后台降采样图）；设备丢失后用它重建位图
+    std::vector<BYTE> pixelSource_;
+    UINT pixelW_ = 0;
+    UINT pixelH_ = 0;
 
 };

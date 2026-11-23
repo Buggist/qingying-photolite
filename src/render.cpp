@@ -268,12 +268,26 @@ bool Renderer::Resize(UINT width, UINT height) {
 }
 
 void Renderer::SetSource(IWICBitmapSource* base, IWICBitmapSource* mip, UINT mipW, UINT mipH) {
+    pixelSource_.clear();
+    pixelW_ = 0;
+    pixelH_ = 0;
     srcBase_.Set(base);
     srcMip_.Set(mip);
     srcMipW_ = mipW;
     srcMipH_ = mipH;
     srcDirty_ = true;
     if (rt_) RebuildBitmaps();
+}
+
+bool Renderer::SetPixelsSource(std::vector<BYTE>&& pixels, UINT width, UINT height) {
+    if (!rt_ || pixels.empty() || width == 0 || height == 0) return false;
+    pixelSource_ = std::move(pixels);
+    pixelW_ = width;
+    pixelH_ = height;
+    srcBase_.Reset();
+    srcMip_.Reset();
+    srcDirty_ = true;
+    return RebuildBitmaps();
 }
 
 void Renderer::InvalidateBitmaps() {
@@ -289,6 +303,20 @@ bool Renderer::RebuildBitmaps() {
     bmpW_ = 0;
     bmpH_ = 0;
     if (!rt_) return false;
+
+    if (!pixelSource_.empty() && pixelW_ > 0 && pixelH_ > 0) {
+        D2D1_BITMAP_PROPERTIES px = D2D1::BitmapProperties(
+            D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED), 96.0f, 96.0f);
+        const UINT pitch = static_cast<UINT>(pixelSource_.size() / pixelH_);
+        if (FAILED(rt_->CreateBitmap(D2D1::SizeU(pixelW_, pixelH_), pixelSource_.data(), pitch, px,
+                                     bitmap_.Put())) ||
+            !bitmap_) {
+            return false;
+        }
+        bmpW_ = pixelW_;
+        bmpH_ = pixelH_;
+        return true;
+    }
 
     IWICBitmapSource* src = srcMip_ ? srcMip_.Get() : srcBase_.Get();
     if (!src) return true;  // 没有图片是合法状态

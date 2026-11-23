@@ -1,6 +1,7 @@
 // 轻影 PhotoLite —— 主程序：窗口、输入、文件操作
 #include "common.h"
 #include "image.h"
+#include "mip.h"
 #include "render.h"
 #include "theme.h"
 #include "selftest.h"
@@ -49,6 +50,8 @@ struct App {
 
     ComPtr<IWICImagingFactory> wic;
     Renderer renderer;
+    MipBuilder mipBuilder;      // 降采样图在后台线程构建
+    int mipRequestedK = -1;
 
     ImageDoc doc;
     ComPtr<IWICFormatConverter> full;
@@ -307,23 +310,19 @@ void ApplyMipIfDue() {
     if (g.wantMipK == g.mipK) return;
 
     if (g.wantMipK == 0) {
-        g.mip.Reset();
         g.mipK = 0;
+        g.mipRequestedK = -1;
         g.renderer.SetSource(g.full.Get(), nullptr, 0, 0);
         Repaint();
         return;
     }
 
+    if (g.mipRequestedK == g.wantMipK) return;  // 后台正在构建这一级
+
     const UINT w = static_cast<UINT>(std::max<long>(1, static_cast<long>(g.doc.width) >> g.wantMipK));
     const UINT h = static_cast<UINT>(std::max<long>(1, static_cast<long>(g.doc.height) >> g.wantMipK));
-
-    ComPtr<IWICFormatConverter> scaled;
-    if (ScaleImage(g.wic.Get(), g.full.Get(), w, h, scaled)) {
-        g.mip = std::move(scaled);
-        g.mipK = g.wantMipK;
-        g.renderer.SetSource(g.full.Get(), g.mip.Get(), w, h);
-        Repaint();
-    }
+    g.mipRequestedK = g.wantMipK;
+    g.mipBuilder.Request(g.doc.path, g.wantMipK, w, h);  // 立即返回，解码在后台线程
 }
 
 void ClearImage() {
@@ -331,7 +330,7 @@ void ClearImage() {
     g.files.clear();
     g.doc = ImageDoc{};
     g.full.Reset();
-    g.mip.Reset();
+    g.mipBuilder.Cancel();
     g.mipK = 0;
     g.wantMipK = 0;
     g.renderer.SetSource(nullptr, nullptr, 0, 0);
@@ -357,7 +356,7 @@ bool LoadCurrent(int idx, bool keepView, bool quiet) {
     g.doc = doc;
     g.full = std::move(pixels);
     g.rotation = doc.initialRotation;
-    g.mip.Reset();
+    g.mipBuilder.Cancel();
     g.mipK = 0;
     g.wantMipK = 0;
     g.renderer.SetSource(g.full.Get(), nullptr, 0, 0);
@@ -515,7 +514,7 @@ void DeleteCurrent() {
 
     // 正在显示的图片持有文件句柄，删之前必须释放解码器
     g.full.Reset();
-    g.mip.Reset();
+    g.mipBuilder.Cancel();
     g.mipK = 0;
     g.wantMipK = 0;
     g.renderer.SetSource(nullptr, nullptr, 0, 0);
@@ -690,7 +689,7 @@ void RenameCurrent() {
 
     // 同样要先放掉文件句柄，否则改名会失败
     g.full.Reset();
-    g.mip.Reset();
+    g.mipBuilder.Cancel();
     g.mipK = 0;
     g.wantMipK = 0;
     g.renderer.SetSource(nullptr, nullptr, 0, 0);
@@ -1091,6 +1090,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     switch (msg) {
         case WM_CREATE:
             g.hwnd = hwnd;
+            g.mipBuilder.Init(hwnd);
             DragAcceptFiles(hwnd, TRUE);
             // 提权进程也能接收拖放
             ChangeWindowMessageFilterEx(hwnd, WM_DROPFILES, MSGFLT_ALLOW, nullptr);
@@ -1149,6 +1149,31 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
 
         case WM_ERASEBKGND:
             return 1;
+
+        // 后台降采样图完成：只做一次小位图上传
+        case MipBuilder::kReadyMessage: {
+            if (!HasImage() || lp == 0) {
+                g.mipRequestedK = -1;
+                return 0;
+            }
+
+            int level = 0;
+            UINT w = 0;
+            UINT h = 0;
+            std::vector<BYTE> pixels;
+            if (!g.mipBuilder.Take(level, pixels, w, h)) return 0;
+
+            if (level != g.wantMipK) {   // 期间又缩放过，丢弃这次结果
+                g.mipRequestedK = -1;
+                return 0;
+            }
+            if (g.renderer.SetPixelsSource(std::move(pixels), w, h)) {
+                g.mipK = level;
+                Repaint();
+            }
+            g.mipRequestedK = -1;
+            return 0;
+        }
 
         case WM_PAINT:
             OnPaint();
@@ -1491,6 +1516,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
 
         case WM_DESTROY:
             KillTimer(hwnd, kTimerTick);
+            g.mipBuilder.Shutdown();
             DragAcceptFiles(hwnd, FALSE);
             PostQuitMessage(0);
             return 0;
