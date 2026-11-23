@@ -26,6 +26,17 @@ D2D1_COLOR_F AppBackgroundColor();
 
 enum class UiFont { Menu, Tip, Hint };
 
+// 缩放采样策略（对应 设置 → 抗锯齿 的三档）
+//   Auto   = 自适应：缩小时线性插值，放大到"看清像素"的倍数后切最近邻
+//   Smooth = 永远线性插值（照片看起来最顺滑）
+//   Off    = 永远最近邻，且强制 0 级全分辨率（按像素查看）
+enum class AaMode { Auto = 0, Smooth = 1, Off = 2 };
+
+// 自动档从哪个显示倍数起改用最近邻。一个源像素已经占据 2×2 屏幕像素之后，
+// 双线性只会把每个像素抹成一片模糊过渡，反而不利于看清细节；
+// 低于这个倍数时最近邻又会出现明显锯齿。所以 2.0 是"两种插值的分界点"。
+inline constexpr float kAaAutoPixelFromScale = 2.0f;
+
 class Renderer {
 public:
     ~Renderer();
@@ -78,9 +89,10 @@ public:
     void DrawToolBar(const UiModel& model, const UiLayout& layout);
 
     void SetUiScale(float scale);
-    // 抗锯齿：开 = 线性插值（平滑缩放）；关 = 最近邻 + 始终用 0 级全分辨率（按像素查看）
-    void SetAntialias(bool on);
-    bool Antialias() const { return antialias_; }
+    void SetAaMode(AaMode mode);
+    AaMode GetAaMode() const { return aaMode_; }
+    // 当前模式下，这一显示倍数是否该走线性插值（自动档据此判断）
+    bool SmoothAtScale(float scale) const;
 
 private:
     bool EnsureDevice();
@@ -93,7 +105,7 @@ private:
 
     HWND hwnd_ = nullptr;
     float uiScale_ = 1.0f;
-    bool antialias_ = true;
+    AaMode aaMode_ = AaMode::Auto;
 
     ComPtr<ID2D1Factory> factory_;
     ComPtr<IDWriteFactory> dwrite_;

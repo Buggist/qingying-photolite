@@ -334,7 +334,7 @@ UINT Renderer::LevelWidth(int level) const {
 
 int Renderer::PickLevel(float needWidth) const {
     // 关掉抗锯齿时不再用金字塔（否则最近邻采样小图会更毛糙），直接用全分辨率
-    if (!antialias_) {
+    if (aaMode_ == AaMode::Off) {
         if (baseBitmap_ || baseSrc_) return 0;
     }
     // 从最低分辨率往高分辨率扫：第一个"宽度仍然够用"的级别就是最省的那一级。
@@ -396,7 +396,15 @@ void Renderer::Clear(D2D1_COLOR_F color) {
     if (rt_) rt_->Clear(color);
 }
 
-void Renderer::SetAntialias(bool on) { antialias_ = on; }
+void Renderer::SetAaMode(AaMode mode) { aaMode_ = mode; }
+
+bool Renderer::SmoothAtScale(float scale) const {
+    switch (aaMode_) {
+        case AaMode::Smooth: return true;
+        case AaMode::Off: return false;
+        default: return scale < kAaAutoPixelFromScale;   // Auto
+    }
+}
 
 void Renderer::DrawImage(float scale, float tx, float ty, int rotation) {
     if (!rt_ || scale <= 0.0f) return;
@@ -416,8 +424,8 @@ void Renderer::DrawImage(float scale, float tx, float ty, int rotation) {
                                                    rotation, eff, tx, ty);
     rt_->SetTransform(m);
     rt_->DrawBitmap(bmp, nullptr, 1.0f,
-                    antialias_ ? D2D1_BITMAP_INTERPOLATION_MODE_LINEAR
-                               : D2D1_BITMAP_INTERPOLATION_MODE_NEAREST_NEIGHBOR);
+                    SmoothAtScale(scale) ? D2D1_BITMAP_INTERPOLATION_MODE_LINEAR
+                                         : D2D1_BITMAP_INTERPOLATION_MODE_NEAREST_NEIGHBOR);
     rt_->SetTransform(kIdentity);
 }
 

@@ -41,7 +41,9 @@ enum : UINT {
     kCmdExit,
     kCmdOpenPaint,
     kCmdOpenWith,
-    kCmdToggleAA,
+    kCmdAAAuto,      // 设置 → 抗锯齿：三档（自动 / 平滑 / 关闭）
+    kCmdAASmooth,
+    kCmdAAOff,
     kCmdHelp,
 };
 
@@ -93,7 +95,7 @@ struct App {
     float menuFileW = 0.0f;
     float menuOpenW = 0.0f;
     float menuSettingsW = 0.0f;
-    bool antialias = true;     // 设置 → 抗锯齿（写进 ini）
+    AaMode aaMode = AaMode::Auto;   // 设置 → 抗锯齿（三档，写进 ini）
 };
 
 App g;
@@ -1087,6 +1089,14 @@ void ShowHelpDialog() {
                 L"轻影 帮助", MB_ICONINFORMATION | MB_OK);
 }
 
+// 抗锯齿三档的唯一入口：菜单、启动读配置都走这里，保证"渲染器 / ini / 重绘"三处一致。
+void ApplyAaMode(AaMode mode, bool save) {
+    g.aaMode = mode;
+    g.renderer.SetAaMode(mode);
+    if (save) SavePrefs();
+    Repaint();
+}
+
 UINT ShowPopupMenu(int which) {    HMENU menu = CreatePopupMenu();
     if (!menu) return 0;
 
@@ -1102,10 +1112,37 @@ UINT ShowPopupMenu(int which) {    HMENU menu = CreatePopupMenu();
         AppendMenuW(menu, MF_STRING | (HasImage() ? MF_ENABLED : MF_GRAYED), kCmdOpenWith,
                     L"打开方式...");
     } else if (which == 2) {
-        AppendMenuW(menu, MF_STRING | (g.antialias ? MF_CHECKED : MF_UNCHECKED), kCmdToggleAA,
-                    L"抗锯齿(A)\t平滑缩放");
+        // 抗锯齿做成三档（子菜单 + 单选圆点）：自动 / 平滑 / 关闭
+        HMENU aa = CreatePopupMenu();
+        if (aa) {
+            struct AaItem {
+                AaMode mode;
+                UINT cmd;
+                const wchar_t* text;
+            };
+            const AaItem items[] = {
+                {AaMode::Auto, kCmdAAAuto, L"自动（默认）"},
+                {AaMode::Smooth, kCmdAASmooth, L"平滑"},
+                {AaMode::Off, kCmdAAOff, L"关闭（放大看像素）"},
+            };
+            for (int i = 0; i < 3; ++i) {
+                MENUITEMINFOW mi{};
+                mi.cbSize = sizeof(mi);
+                mi.fMask = MIIM_ID | MIIM_STRING | MIIM_FTYPE | MIIM_STATE;
+                mi.wID = items[i].cmd;
+                // MFT_RADIOCHECK 只能通过 InsertMenuItem/SetMenuItemInfo 设置，AppendMenu 无效
+                mi.fType = MFT_RADIOCHECK;
+                mi.fState = (g.aaMode == items[i].mode) ? MFS_CHECKED : MFS_UNCHECKED;
+                mi.dwTypeData = const_cast<wchar_t*>(items[i].text);
+                InsertMenuItemW(aa, static_cast<UINT>(i), TRUE, &mi);
+            }
+            AppendMenuW(menu, MF_POPUP, reinterpret_cast<UINT_PTR>(aa), L"抗锯齿(A)");
+        }
         AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
-        AppendMenuW(menu, MF_STRING | MF_GRAYED, 0, L"（关掉后放大看像素更利落）");
+        wchar_t hint[128];
+        swprintf(hint, 128, L"（自动：缩小时平滑，放大 %d%% 起显示像素）",
+                 static_cast<int>(std::lround(kAaAutoPixelFromScale * 100.0f)));
+        AppendMenuW(menu, MF_STRING | MF_GRAYED, 0, hint);
     } else {
         AppendMenuW(menu, MF_STRING, kCmdHelp, L"帮助(H)");
     }
@@ -1146,12 +1183,9 @@ void HandleMenuCommand(UINT cmd) {
         case kCmdExit: PostMessageW(g.hwnd, WM_CLOSE, 0, 0); break;
         case kCmdOpenPaint: OpenCurrentWith(L"mspaint.exe", false); break;
         case kCmdOpenWith: OpenCurrentWith(nullptr, true); break;
-        case kCmdToggleAA:
-            g.antialias = !g.antialias;
-            g.renderer.SetAntialias(g.antialias);
-            SavePrefs();
-            Repaint();
-            break;
+        case kCmdAAAuto: ApplyAaMode(AaMode::Auto, true); break;
+        case kCmdAASmooth: ApplyAaMode(AaMode::Smooth, true); break;
+        case kCmdAAOff: ApplyAaMode(AaMode::Off, true); break;
         case kCmdHelp: ShowHelpDialog(); break;
         default: break;
     }
@@ -1224,15 +1258,34 @@ int ReadIniIntIn(const wchar_t* section, const wchar_t* key, int fallback) {
     return _wtoi(buf);
 }
 
-// 视图相关偏好（[view]）：目前只有抗锯齿开关
+// 三档的 ini 写法：auto / smooth / off（比 0/1 可读，也比数字更容易加档）
+const wchar_t* AaModeToIni(AaMode mode) {
+    switch (mode) {
+        case AaMode::Smooth: return L"smooth";
+        case AaMode::Off: return L"off";
+        default: return L"auto";
+    }
+}
+
+// 两档时代的 antialias=1/0 不再解释（无法区分"手选的关"和"旧的默认"），
+// 一律回落到新的默认值"自动"——这正是这次改档想要的结果。
+AaMode AaModeFromIni(const wchar_t* value) {
+    if (wcscmp(value, L"smooth") == 0) return AaMode::Smooth;
+    if (wcscmp(value, L"off") == 0) return AaMode::Off;
+    return AaMode::Auto;
+}
+
+// 视图相关偏好（[view]）：目前只有抗锯齿档位
 void SavePrefs() {
     const std::wstring ini = ConfigPath();
-    WritePrivateProfileStringW(L"view", L"antialias", g.antialias ? L"1" : L"0", ini.c_str());
+    WritePrivateProfileStringW(L"view", L"antialias", AaModeToIni(g.aaMode), ini.c_str());
 }
 
 void LoadPrefs() {
-    g.antialias = ReadIniIntIn(L"view", L"antialias", 1) != 0;
-    g.renderer.SetAntialias(g.antialias);
+    wchar_t buf[32] = {};
+    const std::wstring ini = ConfigPath();
+    GetPrivateProfileStringW(L"view", L"antialias", L"auto", buf, 32, ini.c_str());
+    ApplyAaMode(AaModeFromIni(buf), false);
 }
 
 int ReadIniInt(const wchar_t* key, int fallback) {

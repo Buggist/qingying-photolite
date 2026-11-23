@@ -153,6 +153,7 @@ DPI：布局、字号、重命名对话框几何在 96/120/144/192 下都有**�
 - [x] DPI：布局与字号在 96/120/144/192 的数值验证（`--uitest` 的 DPI 参数、`--test-dpi`）
 - [x] 真机 125% / 150% 实测（含运行中切换与还原，见上节）
 - [x] 缩放下限＝适应窗口（`tools\test-zoomfloor.ps1`，7 项断言，见上节）
+- [x] 抗锯齿三档（自动 / 平滑 / 关闭），默认自动；`tools\test-aamode.ps1` + `tools\test-aamenu.ps1`
 - [ ] 大图首帧优化（适应窗口时先建 mip 再建全尺寸，可省约 100ms）
 - [ ] 与原版照片查看器做同条件启动耗时 / 内存对比（需窗口可见）
 - [ ] 用户想加的功能（当前只提了拖拽打开，已实现）
@@ -273,12 +274,31 @@ bin\PhotoLite.exe --test-dpi 144 tests\images\big.jpg
 比较画布区域的 MD5——改之前两张一定不同（晚的那张变清晰），改之后**必须完全一致**。
 实测放大 1 步 / 连放 3 步 / 连缩 5 步，三组全部一致。
 
-## 设置菜单与抗锯齿（2026-11-24）
+## 设置菜单与抗锯齿三档（2026-11-24）
 
-- 顶部菜单条现在是「文件(F) / 打开(O) / 设置(S)」+ 右端 `?`；`HitTestMenuBar` 返回 0/1/2/3。
-- `设置 → 抗锯齿`（勾选项）：开＝`LINEAR` 平滑缩放；关＝`NEAREST_NEIGHBOR` 且**强制用 0 级全分辨率**
-  （放大看像素时最利落，不经过金字塔）。开关写进 `PhotoLite.ini` 的 `[view] antialias=1/0`。
-  代码：`Renderer::SetAntialias()` / `PickLevel()` 里 `if (!antialias_) return 0;`。
+- 顶部菜单条是「文件(F) / 打开(O) / 设置(S)」+ 右端 `?`；`HitTestMenuBar` 返回 0/1/2/3。
+- `设置 → 抗锯齿` 是**子菜单 + 单选圆点**，三档（`enum class AaMode`，定义在 `render.h`）：
+
+  | 档位 | 行为 | ini |
+  |---|---|---|
+  | 自动（默认） | `scale < kAaAutoPixelFromScale`(2.0) 用 `LINEAR`，≥200% 用 `NEAREST_NEIGHBOR` | `auto` |
+  | 平滑 | 永远 `LINEAR` | `smooth` |
+  | 关闭 | 永远 `NEAREST_NEIGHBOR`，且**强制 0 级全分辨率**（`PickLevel` 直接返回 0，不过金字塔） | `off` |
+
+- 为什么"自动"是 2 倍而不是 1 倍：一个源像素占到 2×2 屏幕像素之后，双线性只会把每个像素
+  抹成一片模糊过渡，反而不利于看清细节；而 118%/150% 这种小倍数用最近邻会明显锯齿。
+  分界点放在 2.0 是两种插值各自"开始难看"的交界处。常量 `kAaAutoPixelFromScale` 改一处即生效，
+  菜单里的灰字提示（"放大 200% 起显示像素"）是**由这个常量格式化出来的**，不会写歪。
+- 代码路径：`Renderer::SetAaMode()` / `SmoothAtScale(scale)`（`DrawImage` 与 `PickLevel` 都用它）；
+  主程序侧只有一个入口 `ApplyAaMode(mode, save)`——菜单点击、启动读 ini 都走它，保证
+  "渲染器 / ini / 重绘"三处永远一致，不再出现两档时代那种"菜单改了但没落盘"的散落写法。
+- **老 ini 的 `antialias=1/0` 不再解释**：无法区分"手选的关"和"旧默认"，一律回落到新的默认「自动」。
+  这正是这次改档想要的结果，所以没做迁移代码。
+- 坑：`MFT_RADIOCHECK`（单选圆点）**只能**通过 `InsertMenuItem`/`SetMenuItemInfo` 设置，
+  `AppendMenu` 传这个标志无效（会退化成普通勾）。三档子菜单就是用 `InsertMenuItemW` 建的。
+- 回归：`tools\test-aamode.ps1`（ini 驱动，7 项断言测三档在两个倍率下的真实插值）、
+  `tools\test-aamenu.ps1`（真点菜单：`PostMessage` 打开菜单 + `SendInput` 键盘走到第三项，
+  校验 ini 变成 `off`）。插值判定靠数"边缘灰度过渡像素"：平滑每行 2 个、最近邻 0 个。
 
 ## 缩放下限 = 适应窗口（2026-11-24）
 
