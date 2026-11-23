@@ -86,7 +86,7 @@ struct App {
     bool menuOpen = false;
     bool titleDirty = false;
     D2D1_COLOR_F rowColor{};   // 底栏颜色跟随标题栏（含聚焦/失焦切换）
-    bool needRowColor = true;
+    ULONGLONG rowColorUntil = 0;   // 焦点切换后持续采样（标题栏配色有过渡动画）
 };
 
 App g;
@@ -167,6 +167,17 @@ D2D1_COLOR_F SampleCaptionColor() {
     if (!g.hwnd || !GetWindowRect(g.hwnd, &rc)) return AppBackgroundColor();
     const int width = rc.right - rc.left;
     if (width <= 0) return AppBackgroundColor();
+
+    // 自己的标题栏必须没被别的窗口挡住，否则采到的是别人的颜色
+    POINT probe{};
+    probe.x = rc.left + width / 2;
+    probe.y = rc.top + 8;
+    const HWND atPoint = WindowFromPoint(probe);
+    if (!atPoint || GetAncestor(atPoint, GA_ROOT) != g.hwnd) {
+        D2D1_COLOR_F white;
+        white.r = 1.0f; white.g = 1.0f; white.b = 1.0f; white.a = 1.0f;  // 系统非活动标题栏默认色
+        return white;
+    }
 
     HDC screen = GetDC(nullptr);
     if (!screen) return AppBackgroundColor();
@@ -1132,7 +1143,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         case WM_SETTINGCHANGE:
         case WM_THEMECHANGED:
         case 0x0320:   // WM_DWMCOLORIZATIONCOLORCHANGED
-            g.needRowColor = true;
+            g.rowColorUntil = NowMs() + 600;
             break;
 
         case WM_SIZE: {
@@ -1206,8 +1217,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 }
 
                 // 焦点/主题变化后重新采样标题栏颜色（延迟一拍，等 DWM 重绘完）
-                if (g.needRowColor) {
-                    g.needRowColor = false;
+                if (now < g.rowColorUntil) {
                     g.rowColor = SampleCaptionColor();
                     Repaint();
                 }
@@ -1635,6 +1645,7 @@ int WINAPI WinMain(HINSTANCE inst, HINSTANCE, LPSTR, int) {
     }
 
     UpdateLayout();
+    g.rowColorUntil = NowMs() + 1200;
     if (startMaximized) ShowWindow(hwnd, SW_MAXIMIZE);
 
     SetTimer(hwnd, kTimerTick, kTickMs, nullptr);
