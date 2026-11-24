@@ -1,10 +1,13 @@
 # Hand-cursor art regression. Pure file checks: no mouse, no keyboard, no window.
-# 1) tools\cursor_art.py runs and produces both 32x32 PNGs
-# 2) both PNGs pass tools\cursor_png2mask.py (black/white/transparent only)
-# 3) the tables inside src\cursors.cpp match the generator output pixel for pixel
-# 4) thumb rows are identical between open and grab (grab = same thumb, curled fingers)
-# 5) a hollow (outline-only) image is rejected with exit code 2
-# 6) --fill-holes restores exactly the original matrix
+# Source of truth is art\hand-open-32.png / art\hand-grab-32.png (user's hand-drawn
+# 32x32 pixel art, standardised by tools\cursor_standardize.py). checks:
+# 1) art source files exist
+# 2) both art files pass tools\cursor_png2mask.py (black / white / transparent only, no hollow hand)
+# 3) the tables inside src\cursors.cpp match art\*.png pixel for pixel
+# 4) both frames are aligned: bottom row identical, wrist centre on the hotspot column
+# 5) hotspot sits on the palm (h * 22 / 32)
+# 6) a hollow (outline-only) image is rejected with exit code 2
+# 7) --fill-holes restores exactly the original matrix
 # ASCII only (PowerShell 5.1 reads .ps1 as ANSI without BOM).
 
 $ErrorActionPreference = 'Stop'
@@ -15,10 +18,11 @@ $root = Split-Path -Parent $PSScriptRoot
 $py = 'C:\Users\Administrator\.dsh\dsh-runtimes\dsh-primary-runtime\dependencies\python\python.exe'
 if (-not (Test-Path $py)) { Write-Host "FAIL  python-not-found  $py"; exit 1 }
 $env:PYTHONIOENCODING = 'utf-8'
-$art = Join-Path $root 'tools\cursor_art.py'
 $mask = Join-Path $root 'tools\cursor_png2mask.py'
 $src = Join-Path $root 'src\cursors.cpp'
 $out = Join-Path $root 'tests\out'
+$artOpen = Join-Path $root 'art\hand-open-32.png'
+$artGrab = Join-Path $root 'art\hand-grab-32.png'
 
 $fail = 0
 function Check([string]$name, [bool]$ok, [string]$detail) {
@@ -26,64 +30,76 @@ function Check([string]$name, [bool]$ok, [string]$detail) {
     else { Write-Host ("FAIL  {0}  {1}" -f $name, $detail); $script:fail++ }
 }
 
-# ---- 1) generator
-& $py $art --out $out *> $null
-$genOk = ($LASTEXITCODE -eq 0)
-$pngOpen = Join-Path $out 'art-open-32.png'
-$pngGrab = Join-Path $out 'art-grab-32.png'
-Check 'generator-runs' ($genOk -and (Test-Path $pngOpen) -and (Test-Path $pngGrab)) "exit=$LASTEXITCODE"
+# ---- 1) art sources
+Check 'art-present' ((Test-Path $artOpen) -and (Test-Path $artGrab)) `
+    ("open={0} grab={1}" -f (Test-Path $artOpen), (Test-Path $artGrab))
 
 # ---- 2) both images pass validation
 $m1 = Join-Path $out 'test-cursorart-open.txt'
 $m2 = Join-Path $out 'test-cursorart-grab.txt'
-& $py $mask $pngOpen --name kArtOpen32 --matrix-out $m1 *> $null
+& $py $mask $artOpen --name kArtOpen32 --matrix-out $m1 *> $null
 $e1 = $LASTEXITCODE
-& $py $mask $pngGrab --name kArtGrab32 --matrix-out $m2 *> $null
+& $py $mask $artGrab --name kArtGrab32 --matrix-out $m2 *> $null
 $e2 = $LASTEXITCODE
 Check 'images-validate' ($e1 -eq 0 -and $e2 -eq 0) "open=$e1 grab=$e2"
 
-# ---- 3) cursors.cpp tables == generator output
+# ---- 3) cursors.cpp tables == art
 function Strip-Num([string]$line) { return ($line -replace '^\s*\d+\s+', '') }
-$toolRows = @()
-$toolRows += (Get-Content $m1 -Encoding UTF8 | ForEach-Object { Strip-Num $_ })
-$toolRows += (Get-Content $m2 -Encoding UTF8 | ForEach-Object { Strip-Num $_ })
+$open = @(Get-Content $m1 -Encoding UTF8 | ForEach-Object { Strip-Num $_ })
+$grab = @(Get-Content $m2 -Encoding UTF8 | ForEach-Object { Strip-Num $_ })
+$toolRows = $open + $grab
 
 $code = Get-Content $src -Encoding UTF8 -Raw
 $codeRows = @()
 foreach ($m in [regex]::Matches($code, '"([.#+]{32})",')) { $codeRows += $m.Groups[1].Value }
 Check 'tables-in-sync' (($codeRows.Count -eq 64) -and (($codeRows -join '') -eq ($toolRows -join ''))) `
-    "cpp=$($codeRows.Count) rows, png=$($toolRows.Count) rows"
+    "cpp=$($codeRows.Count) rows, art=$($toolRows.Count) rows"
 
-# ---- 4) thumb identical between the two hands
-# Below the fingers the only thing left of the palm (x <= 10) is the thumb, so rows 12..26
-# of columns 0..10 must be byte-identical: "grab = same thumb, only the fingers curl".
-$open = $toolRows[0..31]
-$grab = $toolRows[32..63]
-$diff = @()
-for ($y = 12; $y -le 26; $y++) {
-    $a = $open[$y].Substring(0, 11)
-    $b = $grab[$y].Substring(0, 11)
-    if ($a -ne $b) { $diff += ("y{0}: {1} vs {2}" -f $y, $a, $b) }
+# ---- 4) frame alignment: same bottom row and the same wrist centre
+# The wrist band is a fixed 6 rows (24..29) so this does not depend on the silhouette height:
+# the fist is 9 rows shorter on top, but its wrist must sit exactly where the open hand's does.
+function BottomRow($rows) {
+    for ($y = 31; $y -ge 0; $y--) { if ($rows[$y] -match '[#+]') { return $y } }
+    return -1
 }
-Check 'thumb-identical' ($diff.Count -eq 0) ($(if ($diff.Count) { $diff -join '; ' } else { 'rows 12..26, cols 0..10' }))
+function WristCentre($rows) {
+    $xs = @()
+    for ($y = 24; $y -le 29; $y++) {
+        for ($x = 0; $x -lt 32; $x++) {
+            if ($rows[$y][$x] -ne '.') { $xs += $x }
+        }
+    }
+    if ($xs.Count -eq 0) { return -1 }
+    return (($xs | Measure-Object -Minimum).Minimum + ($xs | Measure-Object -Maximum).Maximum) / 2.0
+}
+$bOpen = BottomRow $open
+$bGrab = BottomRow $grab
+$cOpen = WristCentre $open
+$cGrab = WristCentre $grab
+$aligned = ($bOpen -eq $bGrab) -and ([Math]::Abs($cOpen - $cGrab) -le 0.5) -and `
+           ($cOpen -ge 15) -and ($cOpen -le 18)
+Check 'frames-aligned' $aligned `
+    ("bottom open={0} grab={1}; wrist centre open={2} grab={3} (want equal, 15..18)" -f $bOpen, $bGrab, $cOpen, $cGrab)
 
-# ---- 5) hollow image rejected
+# ---- 5) hotspot on the palm
+Check 'hotspot-palm' ($code -match 'h \* 22 / 32') 'h * 22 / 32'
+
+# ---- 6) hollow image rejected
 $hollow = Join-Path $out 'test-cursorart-hollow.png'
 & $py -c @"
 from PIL import Image
-import numpy as np, sys
-a = np.array(Image.open(r'$pngOpen').convert('RGBA'))
+import numpy as np
+a = np.array(Image.open(r'$artOpen').convert('RGBA'))
 white = (a[:,:,3] > 0) & (a[:,:,0] > 128)
 a[white] = (0, 0, 0, 0)
 Image.fromarray(a, 'RGBA').save(r'$hollow')
-print(int(white.sum()))
 "@ *> $null
 $before = $LASTEXITCODE
 & $py $mask $hollow --name kArtOpen32 *> $null
 $eH = $LASTEXITCODE
 Check 'hollow-rejected' ($before -eq 0 -and $eH -eq 2) "make=$before check=$eH"
 
-# ---- 6) --fill-holes restores the original matrix
+# ---- 7) --fill-holes restores the original matrix
 $fixed = Join-Path $out 'test-cursorart-hollow-fixed.txt'
 & $py $mask $hollow --name kArtOpen32 --fill-holes --matrix-out $fixed *> $null
 $eF = $LASTEXITCODE
