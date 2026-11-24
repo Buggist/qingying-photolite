@@ -1,4 +1,4 @@
-#!/usr/bin/env python3
+﻿#!/usr/bin/env python3
 """cursor_art.py -- 用"白色行区间 + 自动描边"的方式画 32x32 手型光标像素图。
 
 为什么换这种方法：
@@ -32,14 +32,11 @@ SIZE = 32
 # 抓握只靠四指的变化表达，不做透视、不把拇指横叠在手背上）。
 
 THUMB = [
-    (13, 9, 10),
-    (14, 7, 10),
-    (15, 6, 10),
-    (16, 5, 10),
-    (17, 5, 10),
-    (18, 6, 10),
-    (19, 8, 10),
-    (20, 10, 10),
+    (14, 9, 10),
+    (15, 7, 10),
+    (16, 6, 10),
+    (17, 6, 10),
+    (18, 7, 10),
 ]
 
 # 掌与腕：两份共用（握起的拳头掌形不变）。
@@ -52,19 +49,19 @@ PALM = [
 
 # 拇指和掌之间留一道**接缝**：拇指伸出的那几行，掌的左边界右移一列，
 # 让自动描边在两者之间画出一条 1px 黑线。没有这条缝，拇指就融进掌里变成一块肉。
-CREASE_ROWS = range(14, 20)
+CREASE_ROWS = range(15, 19)
 THUMB_SEAM_X1 = 12
 
 # 张开的手：四指白芯各 2px 宽，指缝留 1 列空隙（→ 变成 1px 黑线）。
 # 列位：食指 11-12、中指 14-15、无名指 17-18、小指 20-21；指缝 13/16/19。
 OPEN_TOP = []
-for y in range(6, 13):              # 食指
+for y in range(4, 13):              # 食指
     OPEN_TOP.append((y, 11, 12))
-for y in range(3, 13):              # 中指（最长）
+for y in range(2, 13):              # 中指（最长）
     OPEN_TOP.append((y, 14, 15))
-for y in range(4, 13):              # 无名指
+for y in range(3, 13):              # 无名指
     OPEN_TOP.append((y, 17, 18))
-for y in range(8, 13):              # 小指（最短）
+for y in range(6, 13):              # 小指（最短）
     OPEN_TOP.append((y, 20, 21))
 OPEN_PALM_TOP = [(y, THUMB_SEAM_X1 if y in CREASE_ROWS else 11, 22) for y in range(12, 23)]
 

@@ -54,17 +54,18 @@ foreach ($m in [regex]::Matches($code, '"([.#+]{32})",')) { $codeRows += $m.Grou
 Check 'tables-in-sync' (($codeRows.Count -eq 64) -and (($codeRows -join '') -eq ($toolRows -join ''))) `
     "cpp=$($codeRows.Count) rows, png=$($toolRows.Count) rows"
 
-# ---- 4) thumb rows identical between the two hands
-# thumb = rows 13..20, columns 4..10 (the left part, left of the palm seam at x=11/12)
+# ---- 4) thumb identical between the two hands
+# Below the fingers the only thing left of the palm (x <= 10) is the thumb, so rows 12..26
+# of columns 0..10 must be byte-identical: "grab = same thumb, only the fingers curl".
 $open = $toolRows[0..31]
 $grab = $toolRows[32..63]
 $diff = @()
-for ($y = 13; $y -le 20; $y++) {
-    $a = $open[$y].Substring(4, 7)
-    $b = $grab[$y].Substring(4, 7)
+for ($y = 12; $y -le 26; $y++) {
+    $a = $open[$y].Substring(0, 11)
+    $b = $grab[$y].Substring(0, 11)
     if ($a -ne $b) { $diff += ("y{0}: {1} vs {2}" -f $y, $a, $b) }
 }
-Check 'thumb-identical' ($diff.Count -eq 0) ($(if ($diff.Count) { $diff -join '; ' } else { 'rows 13..20, cols 4..10' }))
+Check 'thumb-identical' ($diff.Count -eq 0) ($(if ($diff.Count) { $diff -join '; ' } else { 'rows 12..26, cols 0..10' }))
 
 # ---- 5) hollow image rejected
 $hollow = Join-Path $out 'test-cursorart-hollow.png'

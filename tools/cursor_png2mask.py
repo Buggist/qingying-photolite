@@ -1,4 +1,4 @@
-#!/usr/bin/env python3
+﻿#!/usr/bin/env python3
 """cursor_png2mask.py -- 把一张手绘光标图转成轻影能直接用的像素矩阵。
 
 用途：用户用图标编辑器画的 32x32 手型光标（PNG/CUR/ICO/BMP 都行），
@@ -15,6 +15,7 @@ src/cursors.cpp 的 C++ 表，并可选输出一张放大预览图供人工确�
 退出码：0 正常；2 有违规像素（除非 --force）；1 读取失败。
 """
 import argparse
+import struct
 import sys
 
 try:
@@ -27,23 +28,51 @@ WHITE = "+"
 CLEAR = "."
 CHARS = {BLACK: 1, WHITE: 2, CLEAR: 0}
 
+# alpha 的容差：
+#   0    .. 127  -> 透明
+#   128  .. 239  -> 报错（这是真的半透明边，抗锯齿/柔化留下的）
+#   240  .. 255  -> 不透明（249/251/253/254 这种是编辑器存 .cur 时的取整噪声，
+#                   肉眼完全一样，按不透明处理；但会作为"提示"报出来，不是悄悄吞掉）
+ALPHA_CLEAR = 128
+ALPHA_OPAQUE = 240
+
 
 def classify(px):
-    """返回 (字符, 错误说明或 None)。"""
+    """返回 (字符, 错误说明或 None, 提示或 None)。"""
     r, g, b, a = px
-    if a < 128:
-        return CLEAR, None
+    if a < ALPHA_CLEAR:
+        return CLEAR, None, None
     lum = (r * 299 + g * 587 + b * 114) // 1000
+    nit = None
+    if a < ALPHA_OPAQUE:
+        nit = "alpha=%d 半透明" % a
     if lum <= 64 and max(r, g, b) <= 96:
         # 允许一点点偏色（截图/压缩导致），但必须够黑
-        err = None if a == 255 else "alpha=%d 半透明黑" % a
-        return BLACK, err
+        err = "alpha=%d 半透明黑（128..249 之间，说明有抗锯齿）" % a if a < ALPHA_OPAQUE else None
+        return BLACK, err, nit
     if lum >= 192 and min(r, g, b) >= 160:
-        err = None if a == 255 else "alpha=%d 半透明白" % a
-        return WHITE, err
-    if a < 255:
-        return CLEAR, "alpha=%d 的半透明像素 (%d,%d,%d)" % (a, r, g, b)
-    return CLEAR, "灰色像素 #%02X%02X%02X (亮度 %d)" % (r, g, b, lum)
+        err = "alpha=%d 半透明白（128..249 之间，说明有抗锯齿）" % a if a < ALPHA_OPAQUE else None
+        return WHITE, err, nit
+    if a < ALPHA_OPAQUE:
+        return CLEAR, "alpha=%d 的半透明像素 (%d,%d,%d)（有抗锯齿）" % (a, r, g, b), None
+    return CLEAR, "灰色像素 #%02X%02X%02X (亮度 %d)" % (r, g, b, lum), None
+
+
+def cur_hotspot(path):
+    """.cur 的热点存在 ICONDIRENTRY 的 wPlanes/wBitCount 两个字段里（对 CUR 而言就是 x/y）。
+    返回 (x, y) 或 None。.ico 没有热点（同一字段是颜色平面/位深）。"""
+    try:
+        with open(path, "rb") as fh:
+            head = fh.read(22)
+    except OSError:
+        return None
+    if len(head) < 22:
+        return None
+    reserved, typ, count = struct.unpack("<HHH", head[:6])
+    if typ != 2 or count < 1:
+        return None
+    _w, _h, _ncol, _res, hx, hy, _nbytes, _off = struct.unpack("<BBBBHHII", head[6:22])
+    return (hx, hy)
 
 
 def find_holes(rows, w, h):
@@ -116,18 +145,30 @@ def main(argv):
     print("尺寸: %dx%d  期望 %dx%d" % (w, h, args.size, args.size))
     if (w, h) != (args.size, args.size):
         print("! 尺寸不符：请在设计尺寸上画，或用 --size 指定实际尺寸")
+    hotspot = cur_hotspot(args.input)
+    if hotspot:
+        print("图里标的热点: (%d, %d)" % hotspot)
 
     px = im.load()
     rows = []
     bad = []
+    nits = []
     for y in range(h):
         row = []
         for x in range(w):
-            ch, err = classify(px[x, y])
+            ch, err, nit = classify(px[x, y])
             if err:
                 bad.append((x, y, err))
+            if nit:
+                nits.append((x, y, nit))
             row.append(ch)
         rows.append("".join(row))
+
+    if nits:
+        print("\n提示：%d 个像素不是 0/255 的 alpha，但已经 >= %d，按不透明处理（编辑器存 .cur 的取整噪声）："
+              % (len(nits), ALPHA_OPAQUE))
+        print("  " + ", ".join("(%d,%d) %s" % (x, y, n) for x, y, n in nits[:8])
+              + (" ..." if len(nits) > 8 else ""))
 
     # 被轮廓包住的透明区：只画了黑边没填白时，这里会是"空心手"。
     # 空心能通过颜色校验，却是错的 —— 必须单独查。
