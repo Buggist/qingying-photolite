@@ -1,6 +1,7 @@
 // 轻影 PhotoLite —— 主程序：窗口、输入、文件操作
 #include "common.h"
 #include "image.h"
+#include "cursors.h"
 #include "mip.h"
 #include "render.h"
 #include "theme.h"
@@ -104,6 +105,11 @@ struct App {
     float menuOpenW = 0.0f;
     float menuSettingsW = 0.0f;
     AaMode aaMode = AaMode::Auto;   // 设置 → 抗锯齿（四档，写进 ini）
+
+    // 手型光标（自绘，见 cursors.h）：图片可拖动时张开，拖动中握住
+    HICON cursorPan = nullptr;
+    HICON cursorGrab = nullptr;
+    UINT cursorDpi = 0;
 };
 
 App g;
@@ -1482,6 +1488,58 @@ void LoadWindowState(int& x, int& y, int& w, int& h, bool& maximized) {
 // 会被覆盖；改边框色的官方属性 DWMWA_BORDER_COLOR 只有 Win11 才有。所以这里不再尝试
 // 自绘边框——要做成"整窗一色"只能彻底自绘外壳（不值得），保留系统浅灰边框。
 
+// ---------- 手型光标（图片可拖动时张开的手 / 拖动中握住的手）----------
+
+// 图片比画布大（任一维）才谈得上拖动；和 ClampView 用同一条口径，避免"看着能拖却没手型"
+bool CanPanImage() {
+    if (!HasImage()) return false;
+    return EffectiveW() * g.view.scale > CanvasW() + 0.5f ||
+           EffectiveH() * g.view.scale > CanvasH() + 0.5f;
+}
+
+void DestroyCursors() {
+    if (g.cursorPan) { DestroyIcon(g.cursorPan); g.cursorPan = nullptr; }
+    if (g.cursorGrab) { DestroyIcon(g.cursorGrab); g.cursorGrab = nullptr; }
+    g.cursorDpi = 0;
+}
+
+// 光标像素尺寸由 SM_CXCURSOR 决定，随 DPI 变（100%%=32，150%%=48，200%%=64），所以要按 DPI 重建
+void EnsureCursors() {
+    if (g.cursorPan && g.cursorGrab && g.cursorDpi == g.dpi) return;
+    DestroyCursors();
+    UINT size = 32;
+    if (HMODULE user32 = GetModuleHandleW(L"user32.dll")) {
+        using GetMetricsForDpiFn = int(WINAPI*)(int, UINT);
+        auto fn = reinterpret_cast<GetMetricsForDpiFn>(reinterpret_cast<void*>(GetProcAddress(user32, "GetSystemMetricsForDpi")));
+        if (fn) {
+            const int px = fn(SM_CXCURSOR, g.dpi);
+            if (px > 0) size = static_cast<UINT>(px);
+        }
+    }
+    g.cursorPan = pl::CreatePanCursor(static_cast<int>(size), false);
+    g.cursorGrab = pl::CreatePanCursor(static_cast<int>(size), true);
+    g.cursorDpi = g.dpi;
+}
+
+// 光标状态机：拖动中 = 握住的手；按着按钮/菜单在外壳上 = 箭头；图能拖 = 张开的手；否则箭头
+void UpdateCursor() {
+    if (!g.hwnd) return;
+    if (g.dragging) {
+        SetCursor(g.cursorGrab ? g.cursorGrab : LoadCursorW(nullptr, IDC_SIZEALL));
+        return;
+    }
+    POINT pt{};
+    GetCursorPos(&pt);
+    ScreenToClient(g.hwnd, &pt);
+    const bool overChrome = HitTestMenuBar(g.layout, pt.x, pt.y) >= 0 ||
+                            HitTestToolbar(g.layout, pt.x, pt.y) >= 0;
+    if (g.ui.pressedBtn >= 0 || g.menuOpen || overChrome || !CanPanImage()) {
+        SetCursor(LoadCursorW(nullptr, IDC_ARROW));
+        return;
+    }
+    SetCursor(g.cursorPan ? g.cursorPan : LoadCursorW(nullptr, IDC_ARROW));
+}
+
 LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     switch (msg) {
         case WM_CREATE:
@@ -1531,6 +1589,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         case WM_DPICHANGED: {
             g.dpi = HIWORD(wp);
             g.renderer.SetUiScale(static_cast<float>(g.dpi) / 96.0f);
+            EnsureCursors();   // 光标按 SM_CXCURSOR 取尺寸，随 DPI 重建
             const RECT* suggested = reinterpret_cast<const RECT*>(lp);
             if (suggested) {
                 SetWindowPos(hwnd, nullptr, suggested->left, suggested->top,
@@ -1619,6 +1678,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             ScreenToClient(hwnd, &pt);
             const float factor = std::pow(1.18f, static_cast<float>(delta) / 120.0f);
             ZoomAt(static_cast<float>(pt.x), static_cast<float>(pt.y), factor);
+            UpdateCursor();   // 缩放到"可拖动/不可拖动"的边界时，光标要立刻跟着变
             return 0;
         }
 
@@ -1657,7 +1717,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             g.dragStartTx = g.view.tx;
             g.dragStartTy = g.view.ty;
             g.lastInput = NowMs();
-            SetCursor(LoadCursorW(nullptr, IDC_SIZEALL));
+            UpdateCursor();   // 按住即"握住的手"
             return 0;
         }
 
@@ -1675,7 +1735,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             if (g.dragging) {
                 g.dragging = false;
                 ReleaseCapture();
-                SetCursor(LoadCursorW(nullptr, IDC_ARROW));
+                UpdateCursor();
                 Repaint();
             }
             return 0;
@@ -1775,16 +1835,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
 
         case WM_SETCURSOR:
             if (LOWORD(lp) == HTCLIENT) {
-                POINT pt;
-                GetCursorPos(&pt);
-                ScreenToClient(hwnd, &pt);
-                const bool overChrome = HitTestMenuBar(g.layout, pt.x, pt.y) >= 0 ||
-                                        HitTestToolbar(g.layout, pt.x, pt.y) >= 0;
-                if (overChrome) {
-                    SetCursor(LoadCursorW(nullptr, IDC_ARROW));
-                } else {
-                    SetCursor(LoadCursorW(nullptr, g.dragging ? IDC_SIZEALL : IDC_ARROW));
-                }
+                UpdateCursor();
                 return TRUE;
             }
             break;
@@ -1922,6 +1973,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             return 0;
 
         case WM_DESTROY:
+            DestroyCursors();
             KillTimer(hwnd, kTimerTick);
             g.pyramid.Shutdown();
             DragAcceptFiles(hwnd, FALSE);
@@ -2046,6 +2098,7 @@ int WINAPI WinMain(HINSTANCE inst, HINSTANCE, LPSTR, int) {
     UpdateLayout();
     g.rowColor = g.theme.CaptionColor(true);
     LoadPrefs();
+    EnsureCursors();
     if (startMaximized) ShowWindow(hwnd, SW_MAXIMIZE);
 
     SetTimer(hwnd, kTimerTick, kTickMs, nullptr);

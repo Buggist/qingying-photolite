@@ -19,7 +19,7 @@ echo [1/2] 编译资源
 if errorlevel 1 goto :err
 
 echo [2/2] 编译并链接
-"%CXX%" %CXXFLAGS% src\main.cpp src\image.cpp src\render.cpp src\selftest.cpp src\ui.cpp src\theme.cpp src\mip.cpp build\app.res.o -o bin\PhotoLite.exe %LDFLAGS% %LIBS%
+"%CXX%" %CXXFLAGS% src\main.cpp src\cursors.cpp src\image.cpp src\render.cpp src\selftest.cpp src\ui.cpp src\theme.cpp src\mip.cpp build\app.res.o -o bin\PhotoLite.exe %LDFLAGS% %LIBS%
 if errorlevel 1 goto :err
 
 echo.
