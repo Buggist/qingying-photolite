@@ -44,28 +44,59 @@ static void SaveBmp(const wchar_t* path, const std::vector<DWORD>& px, int w, in
     fclose(f);
 }
 
+// 另存一份 32x32 原始 RGBA（顶朝下、无行首），给 tools\cursor_png2mask.py 做往返校验。
+// 这是"当前几何画法的 32x32 位图"，将来换成用户手绘的矩阵时正好拿它对齐比对。
+static void SaveRaw(const wchar_t* path, const std::vector<DWORD>& px, int w, int h) {
+    FILE* f = nullptr;
+    if (_wfopen_s(&f, path, L"wb") != 0 || !f) return;
+    for (int y = 0; y < h; ++y) {
+        for (int x = 0; x < w; ++x) {
+            const DWORD c = px[static_cast<size_t>(y) * w + x];
+            const BYTE rgba[4] = {
+                static_cast<BYTE>((c >> 16) & 0xFF), static_cast<BYTE>((c >> 8) & 0xFF),
+                static_cast<BYTE>(c & 0xFF), static_cast<BYTE>(c >> 24),
+            };
+            fwrite(rgba, 1, 4, f);
+        }
+    }
+    fclose(f);
+}
+
 int wmain() {
-    for (int pass = 0; pass < 2; ++pass) {
-        const bool grabbed = pass == 1;
-        HBITMAP bmp = pl::RenderHandBitmap(32, grabbed);
-        if (!bmp) return 1;
-        BITMAPINFO bi{};
-        bi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
-        bi.bmiHeader.biWidth = 32;
-        bi.bmiHeader.biHeight = -32;
-        bi.bmiHeader.biPlanes = 1;
-        bi.bmiHeader.biBitCount = 32;
-        bi.bmiHeader.biCompression = BI_RGB;
-        std::vector<DWORD> px(32 * 32);
-        HDC dc = CreateCompatibleDC(nullptr);
-        GetDIBits(dc, bmp, 0, 32, px.data(), &bi, DIB_RGB_COLORS);
-        DeleteDC(dc);
-        DeleteObject(bmp);
-        SaveBmp(grabbed ? L"hand-grab.bmp" : L"hand-open.bmp", px, 32, 32, 10);
-        // 顺便验证光标本身能创建出来
-        HICON icon = pl::CreatePanCursor(32, grabbed);
-        wprintf(L"%ls icon=%p\n", grabbed ? L"grab" : L"open", icon);
-        if (icon) DestroyIcon(icon);
+    // 32 = 100% DPI，48 = 150%，64 = 200%：三个尺寸都出图，顺便检查最近邻放大是否可接受
+    for (int size : {32, 48, 64}) {
+        for (int pass = 0; pass < 2; ++pass) {
+            const bool grabbed = pass == 1;
+            HBITMAP bmp = pl::RenderHandBitmap(size, grabbed);
+            if (!bmp) return 1;
+            BITMAPINFO bi{};
+            bi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+            bi.bmiHeader.biWidth = size;
+            bi.bmiHeader.biHeight = -size;
+            bi.bmiHeader.biPlanes = 1;
+            bi.bmiHeader.biBitCount = 32;
+            bi.bmiHeader.biCompression = BI_RGB;
+            std::vector<DWORD> px(static_cast<size_t>(size) * size);
+            HDC dc = CreateCompatibleDC(nullptr);
+            GetDIBits(dc, bmp, 0, static_cast<UINT>(size), px.data(), &bi, DIB_RGB_COLORS);
+            DeleteDC(dc);
+            DeleteObject(bmp);
+            wchar_t nameBmp[64];
+            wchar_t nameRaw[64];
+            if (size == 32) {
+                swprintf_s(nameBmp, L"hand-%ls.bmp", grabbed ? L"grab" : L"open");
+                swprintf_s(nameRaw, L"hand-%ls-32.rgba", grabbed ? L"grab" : L"open");
+            } else {
+                swprintf_s(nameBmp, L"hand-%ls-%d.bmp", grabbed ? L"grab" : L"open", size);
+                swprintf_s(nameRaw, L"hand-%ls-%d.rgba", grabbed ? L"grab" : L"open", size);
+            }
+            SaveBmp(nameBmp, px, size, size, size == 32 ? 10 : 1);
+            SaveRaw(nameRaw, px, size, size);
+            // 顺便验证光标本身能创建出来
+            HICON icon = pl::CreatePanCursor(size, grabbed);
+            wprintf(L"%ls@%d icon=%p\n", grabbed ? L"grab" : L"open", size, icon);
+            if (icon) DestroyIcon(icon);
+        }
     }
     return 0;
 }

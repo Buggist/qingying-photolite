@@ -1,166 +1,145 @@
 // 轻影 PhotoLite —— 手型光标绘制
 //
-// 画法要点（改过一版：上一版用"胶囊拼手"，指缝的黑边被相邻胶囊的白面盖掉，手指会糊成一片）：
-//   * 手是**一个多边形轮廓**，指缝是轮廓上的 V 形凹口 —— 描边只出现在外轮廓上，
-//     手指之间天然有黑线，不会再连成一片。
-//   * 用 BeginPath/EndPath + StrokeAndFillPath：一次调用同时描边和填白，交界处不会互相覆盖。
-//   * 不做超采样：光标要"非黑即白"，缩放平滑反而会糊（用户明确要求纯黑纯白的像素）。
+// 现在的画法：**直接给像素图**（32x32，只有纯黑 / 纯白 / 透明）。
+//
+// 为什么不再用 GDI 多边形描边（v1、v2 的教训，数字实测于 32x32）：
+//   * 原来按 32x32 设计单位画轮廓 + 1.7px 圆头笔画，笔画会把 2px 宽的指缝吃掉，
+//     四根手指的白芯只剩 1px 宽，整只手糊成一块黑砖；
+//   * 握住的拳头更糟：指节的凹口深 2.2 单位，被笔画抹平，第 11 行整行 32 个像素全黑；
+//   * 还出现零散单像素（例：张开手 (24,9) 有个孤立黑点）和实心黑块（小指 10~12 行）。
+//   像素图这活儿必须逐像素控制，GDI 的亚像素光栅化在这里帮倒忙。
+//
+// 像素图的规则（由工具保证，不靠手工数格子）：
+//   * 只写"白色填充"的行区间，黑边由程序按 8 邻域外扩 1px 自动生成 —— 描边永远恰好 1px；
+//   * 指缝 = 两根手指白芯之间留 1 列空隙，自动描边会把它填成 1px 黑线；
+//   * 输出只有上述三种像素，天然没有抗锯齿（鼠标指针要"非黑即白"）。
+//
+// 重新生成 / 改画稿的两条路：
+//   python tools\cursor_art.py --out tests\out            # 改上面的行区间，出图和表
+//   python tools\cursor_png2mask.py 手绘图.png --name kArtOpen32   # 手绘 PNG/CUR 转表
+// 两个工具都会校验"只有纯黑/纯白/全透明"，出 12 倍放大图供肉眼确认。
 #include "cursors.h"
 
-#include <cmath>
+#include <cstddef>
 
 namespace pl {
 namespace {
 
-// 所有几何都写在 32x32 的"设计单位"里，y 轴向下。
-constexpr int kDesign = 32;
-constexpr int kSuper = 1;   // 故意不超采样：鼠标指针必须纯黑纯白，抗锯齿会带来灰边
+// 设计网格。光标位图一律按这张网格存，其它尺寸（48/64…）由最近邻放大得到 ——
+// 像素指针放大时出现 1px/2px 交替的笔画是正常的，插值放大反而会出灰边。
+constexpr int kArtSize = 32;
 
-struct P {
-    float x, y;
+// 张开的手：四指朝上（中指最高），拇指从左侧伸出，掌与拇指之间有一道 1px 接缝。
+const char* const kArtOpen32[kArtSize] = {
+    "................................",
+    "................................",
+    ".............####...............",
+    ".............#++####............",
+    ".............#++#++#............",
+    "..........####++#++#............",
+    "..........#++#++#++#............",
+    "..........#++#++#++####.........",
+    "..........#++#++#++#++#.........",
+    "..........#++#++#++#++#.........",
+    "..........#++#++#++#++#.........",
+    "..........#++#++#++#++##........",
+    "........###++++++++++++#........",
+    "......###++++++++++++++#........",
+    ".....##++++#+++++++++++#........",
+    "....##+++++#+++++++++++#........",
+    "....#++++++#+++++++++++#........",
+    "....#++++++#+++++++++++#........",
+    "....##+++++#+++++++++++#........",
+    ".....###+++#+++++++++++#........",
+    ".......###+++++++++++++#........",
+    ".........##++++++++++++#........",
+    "..........#++++++++++++#........",
+    "..........#+++++++++++##........",
+    "..........#+++++++++++#.........",
+    "..........##+++++++++##.........",
+    "...........###########..........",
+    "................................",
+    "................................",
+    "................................",
+    "................................",
+    "................................",
 };
 
-// 张开的手：四指朝上，指缝凹口切到 y=12，所以四根手指彼此分开；拇指从左侧伸出。
-const P kOpenHand[] = {
-    {9.0f, 29.0f},   {9.0f, 21.0f},                                          // 掌根左侧
-    {6.2f, 21.0f},   {4.0f, 19.0f},  {4.2f, 16.2f},  {6.4f, 14.6f},  {9.0f, 15.6f},  // 拇指
-    {9.0f, 12.0f},                                                           // 回到掌侧
-    {9.0f, 6.5f},    {12.4f, 6.5f},  {12.4f, 12.0f},                        // 食指 + 指缝 1
-    {13.6f, 12.0f},  {13.6f, 4.0f},  {17.0f, 4.0f},   {17.0f, 12.0f},        // 中指 + 指缝 2
-    {18.2f, 12.0f},  {18.2f, 5.5f},  {21.4f, 5.5f},   {21.4f, 12.0f},        // 无名指 + 指缝 3
-    {22.6f, 12.0f},  {22.6f, 9.5f},  {24.2f, 9.5f},                          // 小指
-    {24.2f, 20.0f},  {24.2f, 26.0f}, {21.0f, 29.0f},                        // 掌根右侧
+// 握住的手：四指蜷起成四段指节鼓包，指缝下延两行成为关节凹口。
+// 拇指沿用张开手的那一段（同一批行列，逐像素相同）—— 抓握只靠四指的变化表达，
+// 不做透视、也不把拇指横叠到手背上（那样看着像一根香肠）。
+const char* const kArtGrab32[kArtSize] = {
+    "................................",
+    "................................",
+    "................................",
+    "................................",
+    "................................",
+    "................................",
+    "................................",
+    "................................",
+    "................................",
+    "................................",
+    ".............#######............",
+    "..........####++#++####.........",
+    "........###++#++#++#++#.........",
+    "......###++++#++#++#++##........",
+    ".....##++++#+++++++++++#........",
+    "....##+++++#+++++++++++#........",
+    "....#++++++#+++++++++++#........",
+    "....#++++++#+++++++++++#........",
+    "....##+++++#+++++++++++#........",
+    ".....###+++#+++++++++++#........",
+    ".......###+++++++++++++#........",
+    ".........##++++++++++++#........",
+    "..........#++++++++++++#........",
+    "..........#+++++++++++##........",
+    "..........#+++++++++++#.........",
+    "..........##+++++++++##.........",
+    "...........###########..........",
+    "................................",
+    "................................",
+    "................................",
+    "................................",
+    "................................",
 };
 
-// 握住的手：上面四个圆鼓（蜷起的手指背）+ 三道浅凹口，拇指另画一条横在掌前。
-// 握住的手：**和张开的手共用同一个拇指轮廓**，只把四指改成蜷起（浅凹口），
-// 靠"手指张开 vs 收拢"表达抓握。这样既不用给拇指做透视，也不会出现"香肠叠在手背上"。
-const P kFist[] = {
-    {9.0f, 29.0f},   {9.0f, 21.0f},                                          // 掌根左侧
-    {6.2f, 21.0f},   {4.0f, 19.0f},  {4.2f, 16.2f},  {6.4f, 14.6f},  {9.0f, 15.6f},  // 拇指（同左图）
-    {9.0f, 12.0f},                                                           // 回到掌侧
-    {9.0f, 10.2f},   {11.6f, 10.2f}, {11.6f, 12.4f},                        // 蜷起的食指
-    {12.8f, 12.4f},  {12.8f, 9.8f},  {15.4f, 9.8f},   {15.4f, 12.4f},        // 中指
-    {16.6f, 12.4f},  {16.6f, 10.0f}, {19.2f, 10.0f},  {19.2f, 12.4f},        // 无名指
-    {20.4f, 12.4f},  {20.4f, 10.8f}, {22.6f, 10.8f},                        // 小指
-    {24.0f, 14.0f},  {24.0f, 20.0f}, {24.0f, 26.0f},  {21.0f, 29.0f},       // 掌根右侧
-};
-
-inline int R(float v) { return static_cast<int>(std::lround(v)); }
-
-void DrawPolygonPath(HDC dc, HPEN pen, HBRUSH brush, const P* pts, size_t count, float s) {
-    BeginPath(dc);
-    MoveToEx(dc, R(pts[0].x * s), R(pts[0].y * s), nullptr);
-    for (size_t i = 1; i < count; ++i) LineTo(dc, R(pts[i].x * s), R(pts[i].y * s));
-    CloseFigure(dc);
-    EndPath(dc);
-    StrokeAndFillPath(dc);
-}
-
-void DrawRoundRectPath(HDC dc, float x1, float y1, float x2, float y2, float radius, float s) {
-    BeginPath(dc);
-    RoundRect(dc, R(x1 * s), R(y1 * s), R(x2 * s), R(y2 * s), R(radius * s), R(radius * s));
-    EndPath(dc);
-    StrokeAndFillPath(dc);
+// '#' 纯黑描边、'+' 纯白填充、其余（'.'）全透明。像素按 0xAARRGGBB 存。
+inline DWORD PixelFromChar(char ch) {
+    if (ch == '#') return 0xFF000000u;
+    if (ch == '+') return 0xFFFFFFFFu;
+    return 0u;
 }
 
 }  // namespace
 
 HBITMAP RenderHandBitmap(int sizePx, bool grabbed) {
     if (sizePx < 8) sizePx = 8;
-
-    const int big = sizePx * kSuper;
-    const float s = static_cast<float>(big) / static_cast<float>(kDesign);
+    const char* const* art = grabbed ? kArtGrab32 : kArtOpen32;
 
     BITMAPINFO bi{};
     bi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
-    bi.bmiHeader.biWidth = big;
-    bi.bmiHeader.biHeight = -big;   // 顶朝下
+    bi.bmiHeader.biWidth = sizePx;
+    bi.bmiHeader.biHeight = -sizePx;   // 顶朝下
     bi.bmiHeader.biPlanes = 1;
     bi.bmiHeader.biBitCount = 32;
     bi.bmiHeader.biCompression = BI_RGB;
 
-    void* bigBits = nullptr;
-    HBITMAP bigBmp = CreateDIBSection(nullptr, &bi, DIB_RGB_COLORS, &bigBits, nullptr, 0);
-    if (!bigBmp || !bigBits) {
-        if (bigBmp) DeleteObject(bigBmp);
+    void* bits = nullptr;
+    HBITMAP bmp = CreateDIBSection(nullptr, &bi, DIB_RGB_COLORS, &bits, nullptr, 0);
+    if (!bmp || !bits) {
+        if (bmp) DeleteObject(bmp);
         return nullptr;
     }
-    DWORD* bigPx = static_cast<DWORD*>(bigBits);
-    const size_t bigTotal = static_cast<size_t>(big) * big;
-    for (size_t i = 0; i < bigTotal; ++i) bigPx[i] = 0x00FF00FFu;   // 洋红背景，之后做色键
 
-    HDC dc = CreateCompatibleDC(nullptr);
-    HGDIOBJ oldBmp = SelectObject(dc, bigBmp);
-    SetBkMode(dc, TRANSPARENT);
-
-    LOGBRUSH lbBlack{};
-    lbBlack.lbStyle = BS_SOLID;
-    lbBlack.lbColor = RGB(0, 0, 0);
-    const int penWidth = std::max(1, R(1.7f * s));   // 设计单位 1.7 ≈ 最终 1.7px
-    HPEN pen = ExtCreatePen(PS_GEOMETRIC | PS_SOLID | PS_ENDCAP_ROUND | PS_JOIN_ROUND, penWidth,
-                            &lbBlack, 0, nullptr);
-    HBRUSH white = CreateSolidBrush(RGB(255, 255, 255));
-
-    if (pen && white) {
-        HGDIOBJ oldPen = SelectObject(dc, pen);
-        HGDIOBJ oldBrush = SelectObject(dc, white);
-        if (grabbed) {
-            DrawPolygonPath(dc, pen, white, kFist, sizeof(kFist) / sizeof(kFist[0]), s);
-        } else {
-            DrawPolygonPath(dc, pen, white, kOpenHand, sizeof(kOpenHand) / sizeof(kOpenHand[0]), s);
-        }
-        SelectObject(dc, oldBrush);
-        SelectObject(dc, oldPen);
-    }
-    if (white) DeleteObject(white);
-    if (pen) DeleteObject(pen);
-    SelectObject(dc, oldBmp);
-    DeleteDC(dc);
-
-    // 盒式缩小 kSuper×kSuper；alpha = 覆盖率，颜色只对"非背景"子像素求平均（否则边缘会泛洋红）
-    BITMAPINFO sbi{};
-    sbi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
-    sbi.bmiHeader.biWidth = sizePx;
-    sbi.bmiHeader.biHeight = -sizePx;
-    sbi.bmiHeader.biPlanes = 1;
-    sbi.bmiHeader.biBitCount = 32;
-    sbi.bmiHeader.biCompression = BI_RGB;
-    void* outBits = nullptr;
-    HBITMAP out = CreateDIBSection(nullptr, &sbi, DIB_RGB_COLORS, &outBits, nullptr, 0);
-    if (!out || !outBits) {
-        DeleteObject(bigBmp);
-        if (out) DeleteObject(out);
-        return nullptr;
-    }
-    DWORD* outPx = static_cast<DWORD*>(outBits);
-    const int samples = kSuper * kSuper;
+    DWORD* px = static_cast<DWORD*>(bits);
     for (int y = 0; y < sizePx; ++y) {
+        const char* row = art[y * kArtSize / sizePx];            // 最近邻
         for (int x = 0; x < sizePx; ++x) {
-            int rs = 0, gs = 0, bs = 0, cover = 0;
-            for (int dy = 0; dy < kSuper; ++dy) {
-                for (int dx = 0; dx < kSuper; ++dx) {
-                    const DWORD c = bigPx[static_cast<size_t>(y * kSuper + dy) * big + (x * kSuper + dx)];
-                    if ((c & 0x00FFFFFFu) == 0x00FF00FFu) continue;
-                    rs += static_cast<int>((c >> 16) & 0xFF);
-                    gs += static_cast<int>((c >> 8) & 0xFF);
-                    bs += static_cast<int>(c & 0xFF);
-                    ++cover;
-                }
-            }
-            if (cover == 0) {
-                outPx[static_cast<size_t>(y) * sizePx + x] = 0;
-                continue;
-            }
-            const DWORD a = static_cast<DWORD>(cover * 255 / samples);
-            const DWORD r = static_cast<DWORD>(rs / cover);
-            const DWORD g = static_cast<DWORD>(gs / cover);
-            const DWORD b = static_cast<DWORD>(bs / cover);
-            outPx[static_cast<size_t>(y) * sizePx + x] = (a << 24) | (r << 16) | (g << 8) | b;
+            px[static_cast<size_t>(y) * sizePx + x] =
+                PixelFromChar(row[x * kArtSize / sizePx]);
         }
     }
-    DeleteObject(bigBmp);
-    return out;
+    return bmp;
 }
 
 HICON CreatePanCursor(int sizePx, bool grabbed) {
@@ -172,6 +151,7 @@ HICON CreatePanCursor(int sizePx, bool grabbed) {
     const int w = bm.bmWidth;
     const int h = bm.bmHeight;
 
+    std::vector<DWORD> pixels(static_cast<size_t>(w) * h);
     BITMAPINFO bi{};
     bi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
     bi.bmiHeader.biWidth = w;
@@ -179,7 +159,6 @@ HICON CreatePanCursor(int sizePx, bool grabbed) {
     bi.bmiHeader.biPlanes = 1;
     bi.bmiHeader.biBitCount = 32;
     bi.bmiHeader.biCompression = BI_RGB;
-    std::vector<DWORD> pixels(static_cast<size_t>(w) * h);
     HDC dc = CreateCompatibleDC(nullptr);
     const int got = GetDIBits(dc, color, 0, static_cast<UINT>(h), pixels.data(), &bi, DIB_RGB_COLORS);
     DeleteDC(dc);
@@ -188,7 +167,8 @@ HICON CreatePanCursor(int sizePx, bool grabbed) {
         return nullptr;
     }
 
-    // AND 掩码：alpha < 一半的点算透明（半透明边缘交给 alpha 通道混合）
+    // AND 掩码：alpha < 一半的点算透明（三色像素图里 alpha 只有 0 和 255，
+    // 半透明边只可能来自最近邻放大的边界，这里一并按不透明处理更稳妥）
     const int stride = ((w + 15) / 16) * 2;
     std::vector<BYTE> mask(static_cast<size_t>(stride) * h, 0);
     for (int y = 0; y < h; ++y) {
@@ -202,7 +182,7 @@ HICON CreatePanCursor(int sizePx, bool grabbed) {
 
     ICONINFO ii{};
     ii.fIcon = TRUE;
-    ii.xHotspot = static_cast<DWORD>(w / 2);
+    ii.xHotspot = static_cast<DWORD>(w / 2);      // 落在掌心，拖动时图片跟手
     ii.yHotspot = static_cast<DWORD>(h * 17 / 32);
     ii.hbmMask = maskBmp;
     ii.hbmColor = color;
