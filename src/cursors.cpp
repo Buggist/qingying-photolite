@@ -4,7 +4,7 @@
 //   * 手是**一个多边形轮廓**，指缝是轮廓上的 V 形凹口 —— 描边只出现在外轮廓上，
 //     手指之间天然有黑线，不会再连成一片。
 //   * 用 BeginPath/EndPath + StrokeAndFillPath：一次调用同时描边和填白，交界处不会互相覆盖。
-//   * 4 倍超采样后盒式缩小：GDI 不做抗锯齿，靠这一步得到平滑边缘（alpha = 覆盖率）。
+//   * 不做超采样：光标要"非黑即白"，缩放平滑反而会糊（用户明确要求纯黑纯白的像素）。
 #include "cursors.h"
 
 #include <cmath>
@@ -14,7 +14,7 @@ namespace {
 
 // 所有几何都写在 32x32 的"设计单位"里，y 轴向下。
 constexpr int kDesign = 32;
-constexpr int kSuper = 4;   // 超采样倍数
+constexpr int kSuper = 1;   // 故意不超采样：鼠标指针必须纯黑纯白，抗锯齿会带来灰边
 
 struct P {
     float x, y;
@@ -33,21 +33,18 @@ const P kOpenHand[] = {
 };
 
 // 握住的手：上面四个圆鼓（蜷起的手指背）+ 三道浅凹口，拇指另画一条横在掌前。
+// 握住的手：**和张开的手共用同一个拇指轮廓**，只把四指改成蜷起（浅凹口），
+// 靠"手指张开 vs 收拢"表达抓握。这样既不用给拇指做透视，也不会出现"香肠叠在手背上"。
 const P kFist[] = {
-    {10.0f, 28.0f},  {10.0f, 12.5f},
-    {10.0f, 10.0f},  {12.6f, 10.0f}, {12.6f, 12.6f},                        // 指节 1 + 凹口
-    {14.0f, 12.6f},  {14.0f, 9.4f},  {16.6f, 9.4f},   {16.6f, 12.6f},        // 指节 2
-    {18.0f, 12.6f},  {18.0f, 9.6f},  {20.6f, 9.6f},   {20.6f, 12.6f},        // 指节 3
-    {22.0f, 12.6f},  {22.0f, 11.2f}, {24.0f, 11.2f},                        // 指节 4
-    {24.0f, 25.2f},  {22.2f, 27.6f}, {12.2f, 27.6f},  {10.0f, 26.0f},      // 圆一点的手掌底
+    {9.0f, 29.0f},   {9.0f, 21.0f},                                          // 掌根左侧
+    {6.2f, 21.0f},   {4.0f, 19.0f},  {4.2f, 16.2f},  {6.4f, 14.6f},  {9.0f, 15.6f},  // 拇指（同左图）
+    {9.0f, 12.0f},                                                           // 回到掌侧
+    {9.0f, 10.2f},   {11.6f, 10.2f}, {11.6f, 12.4f},                        // 蜷起的食指
+    {12.8f, 12.4f},  {12.8f, 9.8f},  {15.4f, 9.8f},   {15.4f, 12.4f},        // 中指
+    {16.6f, 12.4f},  {16.6f, 10.0f}, {19.2f, 10.0f},  {19.2f, 12.4f},        // 无名指
+    {20.4f, 12.4f},  {20.4f, 10.8f}, {22.6f, 10.8f},                        // 小指
+    {24.0f, 14.0f},  {24.0f, 20.0f}, {24.0f, 26.0f},  {21.0f, 29.0f},       // 掌根右侧
 };
-
-// 拇指：横在掌前的一根胶囊，用 RoundRect 叠在拳头之上（它自带一圈黑边，所以看得见）
-constexpr float kFistThumbX1 = 9.0f;
-constexpr float kFistThumbY1 = 19.2f;
-constexpr float kFistThumbX2 = 18.8f;
-constexpr float kFistThumbY2 = 22.6f;
-constexpr float kFistThumbRadius = 2.5f;
 
 inline int R(float v) { return static_cast<int>(std::lround(v)); }
 
@@ -110,8 +107,6 @@ HBITMAP RenderHandBitmap(int sizePx, bool grabbed) {
         HGDIOBJ oldBrush = SelectObject(dc, white);
         if (grabbed) {
             DrawPolygonPath(dc, pen, white, kFist, sizeof(kFist) / sizeof(kFist[0]), s);
-            DrawRoundRectPath(dc, kFistThumbX1, kFistThumbY1, kFistThumbX2, kFistThumbY2,
-                              kFistThumbRadius, s);
         } else {
             DrawPolygonPath(dc, pen, white, kOpenHand, sizeof(kOpenHand) / sizeof(kOpenHand[0]), s);
         }
