@@ -605,15 +605,19 @@ void Renderer::DrawToolIcon(int btn, const D2D1_RECT_F& box, D2D1_COLOR_F color)
         }
         case ToolBtn::RotCCW:
         case ToolBtn::RotCW: {
+            // 顺时针：缺口朝右；逆时针：缺口朝左 —— 开口方向本身就是方向提示，
+            // 两个图标并排时一眼能分出顺逆（对齐照片查看器）。
+            // 角度用屏幕坐标：0°=右、90°=下，角度递增即顺时针。
             const bool ccw = (static_cast<ToolBtn>(btn) == ToolBtn::RotCCW);
             const float cx = 12.0f, cy = 12.0f, r = 6.6f;
-            const float from = ccw ? 240.0f : 300.0f;
-            const float to = ccw ? -60.0f : 600.0f;
+            const float from = ccw ? 150.0f : 30.0f;      // 从缺口后沿出发
+            const float to = ccw ? -150.0f : 330.0f;      // 扫 300°，停在缺口前沿
             arc(cx, cy, r, from, to, stroke);
 
-            // 箭头：末端两条短线组成的 V
+            // 箭头：末端两条短线组成的 V，落在缺口边上，指向旋转方向。
+            // 虚线感（V 的开口略大）在 16px 的按钮里比实心三角更容易认出方向。
             const float t = to * 3.14159265f / 180.0f;
-            const float backDeg = to + (ccw ? 24.0f : -24.0f);
+            const float backDeg = to + (ccw ? 26.0f : -26.0f);
             const float tb = backDeg * 3.14159265f / 180.0f;
             const float tipX = cx + r * std::cos(t);
             const float tipY = cy + r * std::sin(t);
@@ -621,8 +625,8 @@ void Renderer::DrawToolIcon(int btn, const D2D1_RECT_F& box, D2D1_COLOR_F color)
             const float baseY = cy + r * std::sin(tb);
             const float nx = std::cos(tb);
             const float ny = std::sin(tb);
-            line(tipX, tipY, baseX + nx * 2.6f, baseY + ny * 2.6f, stroke);
-            line(tipX, tipY, baseX - nx * 2.6f, baseY - ny * 2.6f, stroke);
+            line(tipX, tipY, baseX + nx * 3.1f, baseY + ny * 3.1f, stroke);
+            line(tipX, tipY, baseX - nx * 3.1f, baseY - ny * 3.1f, stroke);
             break;
         }
         case ToolBtn::Delete: {

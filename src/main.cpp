@@ -1067,26 +1067,81 @@ bool CopyImageToClipboard() {
     return true;
 }
 
+// 把 shell 操作的失败原因说清楚：光说"没能启动"用户没法行动。
+void ReportShellFailure(const wchar_t* what, unsigned long code) {
+    wchar_t detail[512];
+    if (code == 0) {
+        swprintf_s(detail, L"没能%s。\n\n系统没有给出错误码。", what);
+    } else {
+        swprintf_s(detail, L"没能%s。\n\n错误代码：0x%08lX", what, code);
+    }
+    std::wstring text = detail;
+    if (IsUserAnAdmin()) {
+        text += L"\n\n提示：轻影正以管理员身份运行。以管理员启动的程序，系统会限制它调用"
+                L"其它程序的对话框与关联设置；用普通身份启动轻影通常就能成功。";
+    }
+    MessageBoxW(g.hwnd, text.c_str(), PL_APP_NAME, MB_ICONWARNING | MB_OK);
+}
+
 void OpenCurrentWith(const wchar_t* app, bool useOpenWithDialog) {
     if (!HasImage()) return;
 
     if (useOpenWithDialog) {
-        // “打开方式”对话框走 shell 的 openas 动词
-        SHELLEXECUTEINFOW sei{};
-        sei.cbSize = sizeof(sei);
-        sei.fMask = SEE_MASK_INVOKEIDLIST | SEE_MASK_FLAG_NO_UI;
-        sei.hwnd = g.hwnd;
-        sei.lpVerb = L"openas";
-        sei.lpFile = g.doc.path.c_str();
-        sei.nShow = SW_SHOWNORMAL;
-        if (ShellExecuteExW(&sei)) return;
-    } else if (app) {
+        // 提权进程：先挡住，别去调 SHOpenWithDialog。
+        //
+        // 实测（2026-11-25，Win10 1809，High 完整性）：提权进程里调用 SHOpenWithDialog
+        // 既不弹窗也不立刻返回 —— 它会一直等一个永远不会出现的 shell 组件，UI 线程被拖住
+        // 一分多钟，最后才以失败返回；而退路 OpenWith.exe 在提权上下文里自己会崩，
+        // 弹出来的是"OpenWith.exe - 应用程序错误"。所以这个判断必须放在调用**之前**。
+        if (IsUserAnAdmin()) {
+            MessageBoxW(g.hwnd,
+                        L"以管理员身份运行时，系统不允许程序弹出「打开方式」对话框。\n\n"
+                        L"可选做法：\n"
+                        L"　· 用普通身份启动轻影（最省事：直接双击 exe，别选「以管理员身份运行」）\n"
+                        L"　· 或在资源管理器里右键这个文件 → 打开方式\n"
+                        L"　· 或先用菜单里的「画图」打开改一下\n\n"
+                        L"这跟「设置为桌面背景」「在文件夹中显示」是同一类限制：\n"
+                        L"系统会拦住提权进程对 shell 的这类调用。",
+                        PL_APP_NAME, MB_ICONINFORMATION | MB_OK);
+            return;
+        }
+
+        // 普通身份：用系统自己的对话框（Vista+ 的 SHOpenWithDialog）。
+        //
+        // 旧写法是 ShellExecuteExW(动词 "openas")，在 Win10 上经常"点了没反应、过几秒
+        // 才失败"：那个动词只有部分文件类型注册过，shell 会先去解析关联、再静默放弃，
+        // 整个过程是阻塞的。SHOpenWithDialog 是同步的，立刻弹出选择程序对话框。
+        OPENASINFO info{};
+        info.pcszFile = g.doc.path.c_str();
+        info.pcszClass = nullptr;
+        info.oaifInFlags = OAIF_ALLOW_REGISTRATION | OAIF_EXEC;
+        const HRESULT hr = SHOpenWithDialog(g.hwnd, &info);
+        if (SUCCEEDED(hr)) return;
+        // 用户自己取消不是错误，别再弹一个警告打断他
+        if (hr == HRESULT_FROM_WIN32(ERROR_CANCELLED)) return;
+
+        // 退路：OpenWith.exe 是 Win8+ "右键 → 打开方式"的官方宿主
+        wchar_t sysDir[MAX_PATH]{};
+        if (GetSystemDirectoryW(sysDir, MAX_PATH)) {
+            const std::wstring openWith = std::wstring(sysDir) + L"\\OpenWith.exe";
+            const std::wstring quoted = L"\"" + g.doc.path + L"\"";
+            const HINSTANCE rc = ShellExecuteW(g.hwnd, L"open", openWith.c_str(),
+                                              quoted.c_str(), nullptr, SW_SHOWNORMAL);
+            if (reinterpret_cast<INT_PTR>(rc) > 32) return;
+        }
+        ReportShellFailure(L"打开「打开方式」对话框", static_cast<unsigned long>(hr));
+        return;
+    }
+
+    if (app) {
         std::wstring quoted = L"\"" + g.doc.path + L"\"";
         HINSTANCE rc = ShellExecuteW(g.hwnd, L"open", app, quoted.c_str(), nullptr, SW_SHOWNORMAL);
         if (reinterpret_cast<INT_PTR>(rc) > 32) return;
+        ReportShellFailure(L"启动目标程序", static_cast<unsigned long>(reinterpret_cast<INT_PTR>(rc)));
+        return;
     }
 
-    MessageBoxW(g.hwnd, L"没能启动目标程序。", PL_APP_NAME, MB_ICONWARNING | MB_OK);
+    ReportShellFailure(L"启动目标程序", 0);
 }
 
 void ShowHelpDialog() {
@@ -1552,6 +1607,18 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             ChangeWindowMessageFilterEx(hwnd, 0x0049 /*WM_COPYGLOBALDATA*/, MSGFLT_ALLOW, nullptr);
             g.dpi = GetDpiForWindow(hwnd);
             return 0;
+
+        // 菜单命令转发。自绘菜单走 TrackPopupMenuEx(TPM_RETURNCMD) 直接拿到命令号，
+        // 所以平时不会有 WM_COMMAND 进来；但把它接上是有意义的：
+        // 屏幕阅读器、AutoHotkey 一类的自动化工具、以及我们的测试都是靠 WM_COMMAND 发命令的。
+        case WM_COMMAND: {
+            const UINT cmd = LOWORD(wp);
+            if (cmd >= kCmdOpen && cmd <= kCmdRotateCCW) {
+                HandleMenuCommand(cmd);
+                return 0;
+            }
+            break;
+        }
 
         // 焦点或主题变化 → 重新取标题栏颜色（底栏要跟着变）
         case WM_ACTIVATE:
