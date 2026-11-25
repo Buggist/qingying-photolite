@@ -1275,16 +1275,9 @@ void OpenCurrentWith(const wchar_t* app, bool useOpenWithDialog) {
         // 用户自己取消不是错误，别再弹一个警告打断他
         if (hr == HRESULT_FROM_WIN32(ERROR_CANCELLED)) return;
 
-        // 退路：OpenWith.exe 是 Win8+ "右键 → 打开方式"的官方宿主
-        wchar_t sysDir[MAX_PATH]{};
-        if (GetSystemDirectoryW(sysDir, MAX_PATH)) {
-            const std::wstring openWith = std::wstring(sysDir) + L"\\OpenWith.exe";
-            const std::wstring quoted = L"\"" + g.doc.path + L"\"";
-            const HINSTANCE rc = ShellExecuteW(g.hwnd, L"open", openWith.c_str(),
-                                              quoted.c_str(), nullptr, SW_SHOWNORMAL);
-            if (reinterpret_cast<INT_PTR>(rc) > 32) return;
-        }
-        ReportShellFailure(L"打开「打开方式」对话框", static_cast<unsigned long>(hr));
+        // 系统对话框没弹出来：退到自建候选菜单。
+        // 不退回 OpenWith.exe —— 实测它在异常上下文里会崩，还不如我们自己的菜单可靠。
+        ShowOwnOpenWithMenu();
         return;
     }
 
