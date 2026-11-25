@@ -54,6 +54,7 @@ enum : UINT {
     kCmdDeleteImage,
     kCmdRotateCW,
     kCmdRotateCCW,
+    kCmdChooseProgram,   // 右键「选择其它程序…」：轻影自己的候选菜单，不依赖 shell
 };
 
 struct App {
@@ -1246,37 +1247,61 @@ void ShowOwnOpenWithMenu() {
     }
 }
 
+// 把系统「打开方式」对话框交给**子进程**去弹。
+//
+// 为什么不直接在主进程里调（这是踩过的坑）：实测本机（Win10 1809，High 完整性）
+// SHOpenWithDialog 会长时间不返回，UI 线程跟着卡死；而照片查看器能正常弹出，说明
+// API 本身没问题，差别在"由谁、在什么进程里调用"。放到子进程里，最坏情况只是子进程
+// 悬着，主窗口照常响应；正常环境下用户看到的就是原生选择器（和原版一致）。
+HANDLE g_openWithHost = nullptr;
+ULONGLONG g_openWithStart = 0;
+
+bool LaunchOpenWithHost() {
+    wchar_t self[MAX_PATH]{};
+    if (!GetModuleFileNameW(nullptr, self, MAX_PATH)) return false;
+    const std::wstring cmd =
+        L"\"" + std::wstring(self) + L"\" --openwith-host \"" + g.doc.path + L"\"";
+    STARTUPINFOW si{};
+    si.cb = sizeof(si);
+    PROCESS_INFORMATION pi{};
+    std::vector<wchar_t> buf(cmd.begin(), cmd.end());
+    buf.push_back(L'\0');
+    if (!CreateProcessW(nullptr, buf.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW, nullptr,
+                        nullptr, &si, &pi)) {
+        return false;
+    }
+    CloseHandle(pi.hThread);
+    g_openWithHost = pi.hProcess;
+    g_openWithStart = GetTickCount64();
+    return true;
+}
+
+// 每 100ms 由主定时器调用一次：子进程结束且报告"对话框没弹出来"时，退到自建候选菜单
+void PollOpenWithHost() {
+    if (!g_openWithHost) return;
+    if (WaitForSingleObject(g_openWithHost, 0) == WAIT_OBJECT_0) {
+        DWORD code = 0;
+        GetExitCodeProcess(g_openWithHost, &code);
+        CloseHandle(g_openWithHost);
+        g_openWithHost = nullptr;
+        if (code == 2) ShowOwnOpenWithMenu();
+        return;
+    }
+    // 30 秒还没结束：绝大多数情况是对话框正开着等用户点，不再盯着它
+    if (GetTickCount64() - g_openWithStart > 30000) {
+        CloseHandle(g_openWithHost);
+        g_openWithHost = nullptr;
+    }
+}
+
 void OpenCurrentWith(const wchar_t* app, bool useOpenWithDialog) {
     if (!HasImage()) return;
 
     if (useOpenWithDialog) {
-        // 提权进程：先挡住，改走自建候选菜单。
-        //
-        // 实测（2026-11-25，Win10 1809）：提权进程里 SHOpenWithDialog 既不弹窗也不返回，
-        // UI 线程被拖住一分多钟才失败；退路 OpenWith.exe 自己会崩（"OpenWith.exe - 应用程序
-        // 错误"）；rundll32 shell32.dll,OpenAs_RunDLL 干脆什么都不显示。三条 shell 路线
-        // 在提权下全废，所以这个判断必须放在调用**之前**，并且换成不依赖 shell UI 的做法。
-        if (IsUserAnAdmin()) {
-            ShowOwnOpenWithMenu();
-            return;
-        }
-
-        // 普通身份：用系统自己的对话框（Vista+ 的 SHOpenWithDialog）。
-        //
-        // 旧写法是 ShellExecuteExW(动词 "openas")，在 Win10 上经常"点了没反应、过几秒
-        // 才失败"：那个动词只有部分文件类型注册过，shell 会先去解析关联、再静默放弃，
-        // 整个过程是阻塞的。SHOpenWithDialog 是同步的，立刻弹出选择程序对话框。
-        OPENASINFO info{};
-        info.pcszFile = g.doc.path.c_str();
-        info.pcszClass = nullptr;
-        info.oaifInFlags = OAIF_ALLOW_REGISTRATION | OAIF_EXEC;
-        const HRESULT hr = SHOpenWithDialog(g.hwnd, &info);
-        if (SUCCEEDED(hr)) return;
-        // 用户自己取消不是错误，别再弹一个警告打断他
-        if (hr == HRESULT_FROM_WIN32(ERROR_CANCELLED)) return;
-
-        // 系统对话框没弹出来：退到自建候选菜单。
-        // 不退回 OpenWith.exe —— 实测它在异常上下文里会崩，还不如我们自己的菜单可靠。
+        // 和照片查看器同样的做法：弹系统自己的「打开方式」选择器。
+        // 旧实现走 ShellExecuteEx 的 "openas" 动词，在 Win10 上经常"点了没反应、过几秒
+        // 才失败"（那个动词只有部分文件类型注册过）—— 这就是用户报的那个 bug。
+        if (LaunchOpenWithHost()) return;
         ShowOwnOpenWithMenu();
         return;
     }
@@ -1491,6 +1516,9 @@ void HandleMenuCommand(UINT cmd) {
         case kCmdExit: PostMessageW(g.hwnd, WM_CLOSE, 0, 0); break;
         case kCmdOpenPaint: OpenCurrentWith(L"mspaint.exe", false); break;
         case kCmdOpenWith: OpenCurrentWith(nullptr, true); break;
+        // 右键里的「选择其它程序…」走轻影自己的候选菜单：系统选择器在某些环境里
+        // 弹不出来（见 LaunchOpenWithHost 注释），这条是永远可用的兜底入口。
+        case kCmdChooseProgram: ShowOwnOpenWithMenu(); break;
         case kCmdAAAuto: ApplyAaMode(AaMode::Auto, true); break;
         case kCmdAASmooth: ApplyAaMode(AaMode::Smooth, true); break;
         case kCmdAAOff: ApplyAaMode(AaMode::Off, true); break;
@@ -1520,7 +1548,7 @@ void ShowContextMenu(int x, int y) {
     HMENU openWith = CreatePopupMenu();
     if (openWith) {
         AppendMenuW(openWith, MF_STRING | enable, kCmdOpenPaint, L"用画图编辑");
-        AppendMenuW(openWith, MF_STRING | enable, kCmdOpenWith, L"选择其它程序...");
+        AppendMenuW(openWith, MF_STRING | enable, kCmdChooseProgram, L"选择其它程序...");
         AppendMenuW(menu, MF_POPUP | enable, reinterpret_cast<UINT_PTR>(openWith), L"打开方式(H)");
     }
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
@@ -1761,7 +1789,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         // 屏幕阅读器、AutoHotkey 一类的自动化工具、以及我们的测试都是靠 WM_COMMAND 发命令的。
         case WM_COMMAND: {
             const UINT cmd = LOWORD(wp);
-            if (cmd >= kCmdOpen && cmd <= kCmdRotateCCW) {
+            if (cmd >= kCmdOpen && cmd <= kCmdChooseProgram) {
                 HandleMenuCommand(cmd);
                 return 0;
             }
@@ -1857,6 +1885,9 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         case WM_TIMER:
             if (wp == kTimerTick) {
                 const ULONGLONG now = NowMs();
+
+                // 「打开方式」宿主子进程的收尾（见 LaunchOpenWithHost）
+                PollOpenWithHost();
 
                 if (g.slideshow && now - g.slideStart >= kSlideMs) {
                     g.slideStart = now;
@@ -2267,6 +2298,60 @@ int WINAPI WinMain(HINSTANCE inst, HINSTANCE, LPSTR, int) {
         g.wic.Reset();
         CoUninitialize();
         return rc;
+    }
+
+    // 「打开方式」宿主：独立进程，只负责弹系统的选择程序对话框（详见 LaunchOpenWithHost）。
+    if (argc >= 3 && _wcsicmp(argv[1], L"--openwith-host") == 0) {
+        static std::wstring target;
+        static int exitCode = 2;
+        target = argv[2];
+
+        WNDCLASSEXW hostClass{};
+        hostClass.cbSize = sizeof(hostClass);
+        hostClass.lpfnWndProc = [](HWND h, UINT m, WPARAM w, LPARAM l) -> LRESULT {
+            if (m == WM_TIMER) {
+                KillTimer(h, 1);
+                OPENASINFO info{};
+                info.pcszFile = target.c_str();
+                info.pcszClass = nullptr;
+                info.oaifInFlags = OAIF_ALLOW_REGISTRATION | OAIF_EXEC;
+                const HRESULT hr = SHOpenWithDialog(h, &info);
+                // 用户点了取消也算"对话框成功弹出来了"，不该再退到自建菜单
+                exitCode = (SUCCEEDED(hr) || hr == HRESULT_FROM_WIN32(ERROR_CANCELLED)) ? 0 : 2;
+                PostMessageW(h, WM_CLOSE, 0, 0);
+                return 0;
+            }
+            if (m == WM_CLOSE) {
+                DestroyWindow(h);
+                return 0;
+            }
+            if (m == WM_DESTROY) {
+                PostQuitMessage(0);
+                return 0;
+            }
+            return DefWindowProcW(h, m, w, l);
+        };
+        hostClass.hInstance = inst;
+        hostClass.lpszClassName = L"PhotoLiteOpenWithHost";
+        RegisterClassExW(&hostClass);
+        HWND host = CreateWindowExW(0, hostClass.lpszClassName, L"", WS_POPUP, 0, 0, 1, 1, nullptr,
+                                    nullptr, inst, nullptr);
+        if (!host) {
+            LocalFree(argv);
+            g.wic.Reset();
+            CoUninitialize();
+            return 2;
+        }
+        SetTimer(host, 1, 250, nullptr);
+        MSG hostMsg{};
+        while (GetMessageW(&hostMsg, nullptr, 0, 0) > 0) {
+            TranslateMessage(&hostMsg);
+            DispatchMessageW(&hostMsg);
+        }
+        LocalFree(argv);
+        g.wic.Reset();
+        CoUninitialize();
+        return exitCode;
     }
 
     WNDCLASSEXW wc{};
