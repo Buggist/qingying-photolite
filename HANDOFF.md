@@ -333,24 +333,39 @@ bin\PhotoLite.exe --test-dpi 144 tests\images\big.jpg
 现在的实现（`OpenCurrentWith(..., useOpenWithDialog = true)`）：
 
 ```
-IsUserAnAdmin() ?  -> 直接弹说明（见下），不调 API
+IsUserAnAdmin() ?  -> 自建候选菜单 ShowOwnOpenWithMenu()（不依赖 shell 的 UI）
                  :  -> SHOpenWithDialog(hwnd, &OPENASINFO{OAIF_ALLOW_REGISTRATION|OAIF_EXEC})
                       S_OK / 用户取消(0x800704C7) -> 结束
                       失败 -> 退路 OpenWith.exe -> 再失败 -> 带错误码的提示框
 ```
 
-`IsUserAnAdmin()` 这个判断**必须放在调用之前**，理由都是实测出来的（2026-11-25，本机 High IL）：
+### 为什么提权时不能走 shell（2026-11-25 实测，本机 High IL）
 
 | 尝试 | 结果 |
 |---|---|
 | `SHOpenWithDialog`（提权进程内） | 不弹窗、**也不返回**，UI 线程被拖住一分多钟后才失败（内部还在泵消息，所以 `WM_NULL` 照样回，容易误判成"没卡"） |
 | 退路 `OpenWith.exe`（提权） | 自己崩：弹出「OpenWith.exe - 应用程序错误」 |
-| `rundll32 shell32.dll,OpenAs_RunDLL`（提权） | 没有可见对话框 |
-| 上面三条在**普通身份**下 | 预期正常（这条本会话无法验证：DSH 自己的 shell 就是 High） |
+| `rundll32 shell32.dll,OpenAs_RunDLL`（提权 / 降权各一次） | 都没有可见对话框 |
+| `OpenWith.exe` / `rundll32` 用 Safer `NORMALUSER` 令牌启动 | `CreateRestrictedToken(LUA_TOKEN)` 会掉到 **Low(0x1000)**，`SaferComputeTokenFromLevel` 在本机也给出 Low → 照样不显示 |
 
-结论：提权进程想用「打开方式」，除了降权启动没有捷径 —— 和「设置为桌面背景」
-「在文件夹中显示」是同一类限制。所以提示框直接把三条出路写清楚：
-用普通身份启动 / 资源管理器右键 → 打开方式 / 先用「画图」打开。
+**关键：本机 UAC 关闭，双击 exe 拿到的就是完整提权令牌**，所以用户即使"正常双击"也会撞上这一整排限制
+（这正是用户报告"双击也是这个对话框"的原因）。
+
+### 提权时的做法：自建候选菜单
+
+不碰 shell 的 UI，直接从注册表枚举"能打开这个扩展名的程序"：
+
+1. `HKCR\.ext` 默认值 → ProgID；
+2. `HKCR\.ext\OpenWithProgids` 的每个值名 → 更多 ProgID；
+3. 每个 ProgID 取 `HKCR\<progid>`（显示名）与 `HKCR\<progid>\shell\open\command`（命令行）；
+4. 去重、跳过轻影自己；菜单标签 = `显示名　—　exe文件名`（注册表里的名字常是"可移植网络图形
+   (PNG) 文件"这种类型名，看不出是哪个程序）；
+5. 末尾固定一项 **「在资源管理器中显示…」**（`ShowInFolder()`）—— 资源管理器右键的「打开方式」
+   不受提权影响，是最后的出口；
+6. 选中后把命令里的 `%1`/`%L` 替换成加引号路径（没有占位符就追加），`CreateProcessW` 拉起。
+
+实测（本机）：菜单三项 + 分隔线 + 兜底项，点击可正常拉起对应程序。
+`--dump-openwith <图片> <输出.txt>` 可以不开 UI 直接看枚举结果（回归用）。
 
 **顺带修的结构问题**：自绘菜单走 `TrackPopupMenuEx(TPM_RETURNCMD)` 直接拿命令号，
 主窗口从来没有 `WM_COMMAND` 分支。现在补上了（`WndProc` 里把 `kCmdOpen..kCmdRotateCCW`

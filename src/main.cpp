@@ -1083,26 +1083,181 @@ void ReportShellFailure(const wchar_t* what, unsigned long code) {
     MessageBoxW(g.hwnd, text.c_str(), PL_APP_NAME, MB_ICONWARNING | MB_OK);
 }
 
+// ---------------------------------------------------------------------------
+// 「打开方式」的自建候选列表
+//
+// 为什么需要：系统的「打开方式」对话框（SHOpenWithDialog / OpenWith.exe / OpenAs_RunDLL）
+// 在**提权进程**里一概用不了 —— 前两个会卡死或崩溃，第三个干脆不显示（2026-11-25 实测）。
+// 而本机 UAC 关掉之后，双击 exe 拿到的就是完整的提权令牌，等于所有人都撞上这个限制。
+// 所以提权时改走自己这条路：从注册表把"能打开这个扩展名的程序"枚举出来，弹一个原生菜单。
+// 这条路不依赖 shell 的 UI，任何完整性级别都有效。
+// ---------------------------------------------------------------------------
+
+struct OpenWithCandidate {
+    std::wstring name;
+    std::wstring command;
+};
+
+std::wstring RegDefaultString(HKEY root, const std::wstring& subkey) {
+    HKEY key = nullptr;
+    if (RegOpenKeyExW(root, subkey.c_str(), 0, KEY_QUERY_VALUE, &key) != ERROR_SUCCESS) return {};
+    wchar_t buf[1024]{};
+    DWORD bytes = sizeof(buf) - sizeof(wchar_t);
+    DWORD type = 0;
+    std::wstring out;
+    if (RegQueryValueExW(key, nullptr, nullptr, &type, reinterpret_cast<LPBYTE>(buf), &bytes) ==
+            ERROR_SUCCESS &&
+        type == REG_SZ) {
+        buf[bytes / sizeof(wchar_t)] = L'\0';
+        out = buf;
+    }
+    RegCloseKey(key);
+    return out;
+}
+
+// HKCR\.ext\OpenWithProgids 的值名就是一堆 ProgID（数据是空的）
+void EnumerateOpenWithProgids(const std::wstring& ext, std::vector<std::wstring>& out) {
+    HKEY key = nullptr;
+    if (RegOpenKeyExW(HKEY_CLASSES_ROOT, (ext + L"\\OpenWithProgids").c_str(), 0, KEY_QUERY_VALUE,
+                      &key) != ERROR_SUCCESS) {
+        return;
+    }
+    for (DWORD i = 0;; ++i) {
+        wchar_t name[256]{};
+        DWORD cch = 256;
+        DWORD type = 0;
+        BYTE data[16]{};
+        DWORD cbData = sizeof(data);
+        const LONG rc = RegEnumValueW(key, i, name, &cch, nullptr, &type, data, &cbData);
+        if (rc == ERROR_NO_MORE_ITEMS) break;
+        if (rc != ERROR_SUCCESS) continue;
+        if (name[0]) out.push_back(name);
+    }
+    RegCloseKey(key);
+}
+
+// 从命令行里抠出 exe 的文件名（"C:\a\b.exe" "%1" 或 C:\a\b.exe %1），用来给菜单做说明后缀
+std::wstring ExeBaseName(const std::wstring& cmd) {
+    std::wstring path;
+    if (!cmd.empty() && cmd[0] == L'"') {
+        const size_t end = cmd.find(L'"', 1);
+        path = cmd.substr(1, end == std::wstring::npos ? std::wstring::npos : end - 1);
+    } else {
+        const size_t space = cmd.find(L' ');
+        path = cmd.substr(0, space == std::wstring::npos ? cmd.size() : space);
+    }
+    const size_t slash = path.find_last_of(L"\\/");
+    if (slash != std::wstring::npos) path = path.substr(slash + 1);
+    return path;
+}
+
+std::vector<OpenWithCandidate> CollectOpenWithCandidates(const std::wstring& path) {
+    std::vector<std::wstring> progids;
+    const size_t dot = path.find_last_of(L'.');
+    const std::wstring ext = (dot == std::wstring::npos) ? std::wstring() : path.substr(dot);
+    if (!ext.empty()) {
+        const std::wstring def = RegDefaultString(HKEY_CLASSES_ROOT, ext);
+        if (!def.empty()) progids.push_back(def);
+        EnumerateOpenWithProgids(ext, progids);
+    }
+
+    std::vector<OpenWithCandidate> out;
+    std::vector<std::wstring> seen;
+    for (const std::wstring& progid : progids) {
+        std::wstring cmd = RegDefaultString(HKEY_CLASSES_ROOT, progid + L"\\shell\\open\\command");
+        if (cmd.empty()) continue;
+        std::wstring lower = cmd;
+        for (wchar_t& ch : lower) ch = static_cast<wchar_t>(towlower(ch));
+        if (lower.find(L"photolite.exe") != std::wstring::npos) continue;   // 别把自己列出来
+        if (std::find(seen.begin(), seen.end(), lower) != seen.end()) continue;
+        seen.push_back(lower);
+
+        std::wstring name = RegDefaultString(HKEY_CLASSES_ROOT, progid);
+        if (name.empty()) name = RegDefaultString(HKEY_CLASSES_ROOT, progid + L"\\shell\\open");
+        if (name.empty()) name = progid;
+        // 注册表里的名字常常是"类型名"（"可移植网络图形 (PNG) 文件"），看不出是哪个程序，
+        // 所以把 exe 文件名缀在后面 —— 用户要选的是"用哪个程序打开"。
+        const std::wstring exe = ExeBaseName(cmd);
+        if (!exe.empty() && name.find(exe) == std::wstring::npos) {
+            name += L"　—　" + exe;
+        }
+        out.push_back(OpenWithCandidate{name, cmd});
+    }
+    return out;
+}
+
+// 把命令里的 %1 / %L 替换成加引号的文件路径；没有占位符就追加
+bool LaunchCommandWithFile(std::wstring cmd, const std::wstring& path) {
+    const std::wstring quoted = L"\"" + path + L"\"";
+    size_t pos = cmd.find(L"%1");
+    if (pos == std::wstring::npos) pos = cmd.find(L"%L");
+    if (pos != std::wstring::npos) {
+        cmd.replace(pos, 2, quoted);
+    } else {
+        cmd += L' ';
+        cmd += quoted;
+    }
+    STARTUPINFOW si{};
+    si.cb = sizeof(si);
+    PROCESS_INFORMATION pi{};
+    std::vector<wchar_t> buf(cmd.begin(), cmd.end());
+    buf.push_back(L'\0');
+    if (!CreateProcessW(nullptr, buf.data(), nullptr, nullptr, FALSE, 0, nullptr, nullptr, &si, &pi)) {
+        return false;
+    }
+    CloseHandle(pi.hThread);
+    CloseHandle(pi.hProcess);
+    return true;
+}
+
+// 提权时的「打开方式」：自己弹一个候选程序菜单
+void ShowInFolder();   // 定义在后面（资源管理器定位，菜单里的兜底出口）
+
+void ShowOwnOpenWithMenu() {
+    const std::vector<OpenWithCandidate> cands = CollectOpenWithCandidates(g.doc.path);
+
+    HMENU menu = CreatePopupMenu();
+    if (!menu) return;
+    for (size_t i = 0; i < cands.size(); ++i) {
+        AppendMenuW(menu, MF_STRING, 1 + static_cast<UINT>(i), cands[i].name.c_str());
+    }
+    // 注册表里一个都没有时的兜底出口：去资源管理器里右键，那条路的「打开方式」不受提权影响
+    if (!cands.empty()) AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+    constexpr UINT kCmdReveal = 1000;
+    AppendMenuW(menu, MF_STRING, kCmdReveal, L"在资源管理器中显示…");
+
+    POINT pt{};
+    GetCursorPos(&pt);
+    SetForegroundWindow(g.hwnd);
+    const UINT picked = TrackPopupMenuEx(menu,
+                                         TPM_RETURNCMD | TPM_LEFTALIGN | TPM_TOPALIGN |
+                                             TPM_RIGHTBUTTON,
+                                         pt.x, pt.y, g.hwnd, nullptr);
+    DestroyMenu(menu);
+
+    if (picked == kCmdReveal) {
+        ShowInFolder();
+        return;
+    }
+    if (picked >= 1 && picked <= cands.size()) {
+        if (!LaunchCommandWithFile(cands[picked - 1].command, g.doc.path)) {
+            ReportShellFailure(L"启动目标程序", GetLastError());
+        }
+    }
+}
+
 void OpenCurrentWith(const wchar_t* app, bool useOpenWithDialog) {
     if (!HasImage()) return;
 
     if (useOpenWithDialog) {
-        // 提权进程：先挡住，别去调 SHOpenWithDialog。
+        // 提权进程：先挡住，改走自建候选菜单。
         //
-        // 实测（2026-11-25，Win10 1809，High 完整性）：提权进程里调用 SHOpenWithDialog
-        // 既不弹窗也不立刻返回 —— 它会一直等一个永远不会出现的 shell 组件，UI 线程被拖住
-        // 一分多钟，最后才以失败返回；而退路 OpenWith.exe 在提权上下文里自己会崩，
-        // 弹出来的是"OpenWith.exe - 应用程序错误"。所以这个判断必须放在调用**之前**。
+        // 实测（2026-11-25，Win10 1809）：提权进程里 SHOpenWithDialog 既不弹窗也不返回，
+        // UI 线程被拖住一分多钟才失败；退路 OpenWith.exe 自己会崩（"OpenWith.exe - 应用程序
+        // 错误"）；rundll32 shell32.dll,OpenAs_RunDLL 干脆什么都不显示。三条 shell 路线
+        // 在提权下全废，所以这个判断必须放在调用**之前**，并且换成不依赖 shell UI 的做法。
         if (IsUserAnAdmin()) {
-            MessageBoxW(g.hwnd,
-                        L"以管理员身份运行时，系统不允许程序弹出「打开方式」对话框。\n\n"
-                        L"可选做法：\n"
-                        L"　· 用普通身份启动轻影（最省事：直接双击 exe，别选「以管理员身份运行」）\n"
-                        L"　· 或在资源管理器里右键这个文件 → 打开方式\n"
-                        L"　· 或先用菜单里的「画图」打开改一下\n\n"
-                        L"这跟「设置为桌面背景」「在文件夹中显示」是同一类限制：\n"
-                        L"系统会拦住提权进程对 shell 的这类调用。",
-                        PL_APP_NAME, MB_ICONINFORMATION | MB_OK);
+            ShowOwnOpenWithMenu();
             return;
         }
 
@@ -2211,6 +2366,25 @@ int WINAPI WinMain(HINSTANCE inst, HINSTANCE, LPSTR, int) {
                      L"  列表前=" + std::to_wstring(before) + L"  列表后=" +
                      std::to_wstring(g.files.size()) + L"  当前=" + g.doc.path);
         Repaint();
+    }
+
+    // 「打开方式」候选列表自测：--dump-openwith <图片> <输出.txt>
+    // 只读注册表、不弹 UI，方便在没有桌面授权的情况下验证枚举结果。
+    if (argc >= 4 && _wcsicmp(argv[1], L"--dump-openwith") == 0) {
+        const std::wstring file = argv[2];
+        const std::vector<OpenWithCandidate> cands = CollectOpenWithCandidates(file);
+        FILE* f = nullptr;
+        if (_wfopen_s(&f, argv[3], L"w, ccs=UTF-8") == 0 && f) {
+            fwprintf(f, L"file=%ls\nIsUserAnAdmin=%d\ncandidates=%zu\n", file.c_str(),
+                     IsUserAnAdmin() ? 1 : 0, cands.size());
+            for (size_t i = 0; i < cands.size(); ++i) {
+                fwprintf(f, L"  [%zu] %ls  ->  %ls\n", i + 1, cands[i].name.c_str(),
+                         cands[i].command.c_str());
+            }
+            fclose(f);
+        }
+        DestroyWindow(hwnd);
+        return 0;
     }
 
     // DPI 切换自测：--test-dpi <目标DPI> <图片>
