@@ -1212,7 +1212,8 @@ bool LaunchCommandWithFile(std::wstring cmd, const std::wstring& path) {
 }
 
 // 提权时的「打开方式」：自己弹一个候选程序菜单
-void ShowInFolder();   // 定义在后面（资源管理器定位，菜单里的兜底出口）
+void ShowInFolder();          // 定义在后面（资源管理器定位，菜单里的兜底出口）
+bool LaunchOpenWithHost();    // 定义在后面（拉起子进程去弹系统选择器）
 
 void ShowOwnOpenWithMenu() {
     const std::vector<OpenWithCandidate> cands = CollectOpenWithCandidates(g.doc.path);
@@ -1222,8 +1223,10 @@ void ShowOwnOpenWithMenu() {
     for (size_t i = 0; i < cands.size(); ++i) {
         AppendMenuW(menu, MF_STRING, 1 + static_cast<UINT>(i), cands[i].name.c_str());
     }
-    // 注册表里一个都没有时的兜底出口：去资源管理器里右键，那条路的「打开方式」不受提权影响
+    // 注册表里一个都没有时的兜底出口：去资源管理器里右键，那条路的「打开方式」不受限制
     if (!cands.empty()) AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+    constexpr UINT kCmdSystemPicker = 1001;
+    AppendMenuW(menu, MF_STRING, kCmdSystemPicker, L"用系统的「打开方式」对话框…");
     constexpr UINT kCmdReveal = 1000;
     AppendMenuW(menu, MF_STRING, kCmdReveal, L"在资源管理器中显示…");
 
@@ -1238,6 +1241,10 @@ void ShowOwnOpenWithMenu() {
 
     if (picked == kCmdReveal) {
         ShowInFolder();
+        return;
+    }
+    if (picked == kCmdSystemPicker) {
+        if (!LaunchOpenWithHost()) ShowInFolder();
         return;
     }
     if (picked >= 1 && picked <= cands.size()) {
@@ -1298,10 +1305,10 @@ void OpenCurrentWith(const wchar_t* app, bool useOpenWithDialog) {
     if (!HasImage()) return;
 
     if (useOpenWithDialog) {
-        // 和照片查看器同样的做法：弹系统自己的「打开方式」选择器。
-        // 旧实现走 ShellExecuteEx 的 "openas" 动词，在 Win10 上经常"点了没反应、过几秒
-        // 才失败"（那个动词只有部分文件类型注册过）—— 这就是用户报的那个 bug。
-        if (LaunchOpenWithHost()) return;
+        // 先给可靠的那条：自建候选菜单（读注册表，不依赖 shell UI）。点一下必有反应。
+        // 系统原生选择器仍在同一菜单的最后一项 —— 实测在部分环境（本机就是）里
+        // SHOpenWithDialog 会一直挂着不返回，所以不能把它放在第一顺位，
+        // 否则用户看到的就是"点了没反应"。
         ShowOwnOpenWithMenu();
         return;
     }

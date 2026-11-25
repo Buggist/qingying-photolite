@@ -1,4 +1,4 @@
-// SHOpenWithDialog 探针：只回答一个问题 —— 在本机上这个 API 会不会弹出"打开方式"对话框、返回什么。
+﻿// SHOpenWithDialog 探针：只回答一个问题 —— 在本机上这个 API 会不会弹出"打开方式"对话框、返回什么。
 //
 // 为什么需要它：PhotoLite 里点「打开方式…」在提权环境下没反应。SHOpenWithDialog 的行为
 // 依进程完整性级别而变，而"提权进程调 shell 对话框"这件事本来就容易被拒，所以要把 HRESULT
@@ -89,6 +89,8 @@ int wmain(int argc, wchar_t** argv) {
     Log(L"IsUserAnAdmin = %d", admin ? 1 : 0);
 
     const HRESULT hrInit = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+    const HRESULT hrOle = OleInitialize(nullptr);   // 照片查看器跑在 rundll32 里，那里是 OLE 初始化过的
+    Log(L"OleInitialize -> 0x%08lX", static_cast<unsigned long>(hrOle));
     Log(L"CoInitializeEx -> 0x%08lX", static_cast<unsigned long>(hrInit));
 
     WNDCLASSEXW wc{};
