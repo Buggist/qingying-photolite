@@ -54,6 +54,10 @@ LRESULT CALLBACK ProbeProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 info.pcszFile = g_file.c_str();
                 info.pcszClass = nullptr;
                 info.oaifInFlags = OAIF_ALLOW_REGISTRATION | OAIF_EXEC;
+                // 关键实验：把调用线程的 DPI 感知临时切成 UNAWARE。我们的清单是 PerMonitorV2，
+                // 而 rundll32（照片查看器的宿主）是 system-aware —— XAML 选择器在 PMv2 里可能卡住。
+                SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_UNAWARE);
+                Log(L"caller DPI context -> UNAWARE");
                 Log(L"calling SHOpenWithDialog(\"%ls\") ...", g_file.c_str());
                 const ULONGLONG t0 = GetTickCount64();
                 g_hr = SHOpenWithDialog(hwnd, &info);
@@ -89,7 +93,7 @@ int wmain(int argc, wchar_t** argv) {
     Log(L"IsUserAnAdmin = %d", admin ? 1 : 0);
 
     const HRESULT hrInit = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
-    const HRESULT hrOle = OleInitialize(nullptr);   // 照片查看器跑在 rundll32 里，那里是 OLE 初始化过的
+    const HRESULT hrOle = OleInitialize(nullptr);
     Log(L"OleInitialize -> 0x%08lX", static_cast<unsigned long>(hrOle));
     Log(L"CoInitializeEx -> 0x%08lX", static_cast<unsigned long>(hrInit));
 
