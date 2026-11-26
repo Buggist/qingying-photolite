@@ -1,4 +1,4 @@
-// 用"降权令牌"启动一个子进程，并报告子进程的完整性级别与弹出的对话框。
+﻿// 用"降权令牌"启动一个子进程，并报告子进程的完整性级别与弹出的对话框。
 //
 // 背景：PhotoLite 在提权（High 完整性）进程里调 SHOpenWithDialog 会卡死不返回，
 // 退路 OpenWith.exe 也会崩。Windows 上让"提权进程去用 shell 的 UI"的标准做法不是
@@ -153,7 +153,7 @@ int wmain(int argc, wchar_t** argv) {
 
     // 给对话框 2.5 秒出现
     std::vector<std::wstring> dialogs;
-    for (int i = 0; i < 25; ++i) {
+    for (int i = 0; i < 120; ++i) {
         Sleep(100);
         std::vector<std::wstring> all;
         EnumWindows(EnumProc, reinterpret_cast<LPARAM>(&all));
@@ -183,11 +183,11 @@ int wmain(int argc, wchar_t** argv) {
                 return TRUE;
             },
             reinterpret_cast<LPARAM>(&ctx));
-        if (target) PostMessageW(target, WM_CLOSE, 0, 0);
+        // 不自动关闭：留着给外部截图/检查
     }
 
     WaitForSingleObject(pi.hProcess, 1500);
-    TerminateProcess(pi.hProcess, 0);
+    // 不杀：留给外部观察（曾经因为杀得太快，把已经弹出的选择器一起关掉了）
     CloseHandle(pi.hThread);
     CloseHandle(pi.hProcess);
     return dialogs.empty() ? 1 : 0;

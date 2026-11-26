@@ -44,6 +44,42 @@ DPI：布局、字号、重命名对话框几何在 96/120/144/192 下都有**�
 - `build.bat` 是唯一构建入口，产物 `bin\PhotoLite.exe`。
 - 静态链接 `-static -static-libgcc -static-libstdc++ -Wl,--gc-sections -s`。
 
+## 完整性级别（Integrity Level）—— 本项目最大的坑（2026-11-26 定案）
+
+**一句话**：exe 的**文件强制标签（mandatory label / SACL）会决定进程的完整性级别**；
+本工作区曾被 DSH 的沙箱标成 Low，于是从这里构建出来的 exe 全是 **Low (0x1000)** 进程，
+而 Low 进程**调不动 shell 的系统对话框**。
+
+症状（当时折磨了两天）：点「打开方式…」，UI 线程干等 12~16 秒，然后弹
+`错误代码：0x80080005`（`CO_E_SERVER_EXEC_FAILURE`）——shell 拒绝拉起中完整性的选择器宿主。
+
+机制（实测数字，不是猜的）：
+
+| exe 标签 | 从同一个 Medium 父进程启动后，子进程实际 IL |
+|---|---|
+| `Mandatory Label\Low` | `0x1000 Low` |
+| `Mandatory Label\Medium` | `0x2000 MediumMinus`（父进程令牌本身就是 0x2000 受限令牌） |
+
+即进程 IL = min(父令牌 IL, 文件标签)。**Low 标签会把本来是 Medium 的进程硬压到 Low。**
+
+修复（目录和文件都要改，否则下次编译出的新 exe 又继承回 Low）：
+
+```
+icacls "bin" /setintegritylevel (OI)(CI)M
+icacls "bin\PhotoLite.exe" /setintegritylevel M
+```
+
+核对：`icacls bin\PhotoLite.exe` 里那一行应显示 `Medium Mandatory Level`。
+`build.bat` 现在会在**编译后自动核对**，是 Low 就大声报警并以退出码 2 结束。
+
+工具：`tests\ilprobe.exe <pid...>` 打印任意进程的令牌完整性级别（不带参数打印自己）；
+`tests\windowwatch.exe dump` 列出当前所有可见顶层窗口。两者都不进构建。
+
+**教训（比这个 bug 本身值钱）**：连续多次误判（火绒 hook、OLE、DPI、提权、子进程隔离、任务计划）
+的根因是**我没有先确认"我看到的运行环境和用户看到的一致"就去找代码问题**。同一个 exe、同样的代码，
+A 环境（Low）必挂、B 环境（Medium）0.7 秒弹出；我一直在错误的完整性级别上复现，于是每个现象都合理、
+每个结论都错。以后遇到"只有我这里坏"的怪现象，先量环境（会话、完整性级别、令牌、桌面），再读代码。
+
 ## 踩过的坑（都验证过，别再重复踩）
 
 0. **火绒（HipsDaemon）会拦截本 exe 的删除操作**，`DeleteFileW` 直接返回 `ERROR_ACCESS_DENIED(5)`，
@@ -322,7 +358,7 @@ bin\PhotoLite.exe --test-dpi 144 tests\images\big.jpg
    会被阈值滤掉，误判成最近邻。改用 **1 像素棋盘格**：双线性把 2×2 邻域平均掉，
    整片画布变成均匀灰（实测 `greyFrac≈0.85`）；最近邻保持黑白噪点（≈0.001）。这个探针与相位无关。
 
-## 打开方式（2026-11-25 修复）与 WM_COMMAND 转发
+## 打开方式（2026-11-26 定案）与 WM_COMMAND 转发
 
 用户报：`打开(O) → 打开方式…` 点了没反应，过一会儿弹「没能启动目标程序」。
 
@@ -330,16 +366,27 @@ bin\PhotoLite.exe --test-dpi 144 tests\images\big.jpg
 只有部分文件类型注册过，shell 会先解析关联、再静默放弃 —— 整个过程是**阻塞**的，
 表现就是"点了没反应，几秒后报错"。
 
-现在的实现（`OpenCurrentWith(..., useOpenWithDialog = true)`）：
+现在的实现（2026-11-26 最终版，**没有**提权判断、没有子进程宿主、没有 OpenWith.exe 退路）：
 
 ```
-IsUserAnAdmin() ?  -> 自建候选菜单 ShowOwnOpenWithMenu()（不依赖 shell 的 UI）
-                 :  -> SHOpenWithDialog(hwnd, &OPENASINFO{OAIF_ALLOW_REGISTRATION|OAIF_EXEC})
-                      S_OK / 用户取消(0x800704C7) -> 结束
-                      失败 -> 退路 OpenWith.exe -> 再失败 -> 带错误码的提示框
+「打开方式…」        -> ShowSystemOpenWithDialog()
+                        绝对路径 + SetCursor(IDC_WAIT) + 直接调
+                        SHOpenWithDialog(hwnd, &OPENASINFO{OAIF_ALLOW_REGISTRATION | OAIF_EXEC})
+                        S_OK / 用户取消(ERROR_CANCELLED) -> 结束
+                        其它失败 -> ReportShellFailure(..., hr) 带 HRESULT 提示
+右键「选择其它程序…」 -> ShowOwnOpenWithMenu()（读注册表枚举候选，永不依赖 shell）
 ```
 
-### 为什么提权时不能走 shell（2026-11-25 实测，本机 High IL）
+**它以前为什么挂着**：不是 API 用错了，是 exe 被标成 Low 完整性级别 —— 见上面
+「完整性级别」一节。标回 Medium 后实测：投递命令到选择器宿主起来约 1 秒，无错误框。
+
+### 2026-11-25 那一夜的实验（**结论作废，数据保留**）
+
+> 下面这些尝试全部是在 **Low 完整性级别**的 exe 上做的，所以无一例外地失败。
+> 真正的原因只有一条（完整性级别），不是"这台机器的 shell 坏了"。
+> 数据留着，是因为它说明"在 Low IL 下，怎么折腾都没用"——包括降权。
+
+（原表标题写的是「为什么提权时不能走 shell」，实际测的是 Low IL，见上。）
 
 补充记录（同日晚，用户配合实测）：
 
@@ -353,10 +400,8 @@ IsUserAnAdmin() ?  -> 自建候选菜单 ShowOwnOpenWithMenu()（不依赖 shell
 
 反证：`PhotoViewer.dll` 里确有 `SHOpenWithDialog` 字符串，原版用它、且能弹出。
 
-**结论（暂时）**：这台机器上，除照片查看器那个进程之外，任何进程同步调用该 API 都会挂住；
-原因在系统/shell 侧，应用层无法绕开。功能侧因此保持「自建候选菜单」为主、
-「用系统的「打开方式」对话框…」作为可选尝试项（跑在子进程里，挂住不卡主窗口）。
-换一台机器用 `tests\openwith-probe.exe` 一跑即可判断是环境问题还是代码问题。
+**当时的错误结论（已推翻）**：这台机器上任何进程调该 API 都会挂、属系统侧问题。
+真正的解释是 exe 的 Low 完整性标签把进程压到 0x1000；标回 Medium 后同一个 API 立刻就正常了。
 
 
 | 尝试 | 结果 |
@@ -366,34 +411,40 @@ IsUserAnAdmin() ?  -> 自建候选菜单 ShowOwnOpenWithMenu()（不依赖 shell
 | `rundll32 shell32.dll,OpenAs_RunDLL`（提权 / 降权各一次） | 都没有可见对话框 |
 | `OpenWith.exe` / `rundll32` 用 Safer `NORMALUSER` 令牌启动 | `CreateRestrictedToken(LUA_TOKEN)` 会掉到 **Low(0x1000)**，`SaferComputeTokenFromLevel` 在本机也给出 Low → 照样不显示 |
 
-**关键：本机 UAC 关闭，双击 exe 拿到的就是完整提权令牌**，所以用户即使"正常双击"也会撞上这一整排限制
-（这正是用户报告"双击也是这个对话框"的原因）。
+**当时的误判**："本机 UAC 关闭，双击 exe 拿到的就是完整提权令牌" —— 实测 `explorer.exe`
+的令牌是 `Medium (0x3000)`，而双击得到的进程 IL = min(令牌 IL, 文件标签) = Medium。
+所谓"提权"不是这里的问题，Low 标签才是。
 
-### 提权时的做法：自建候选菜单
+### 自建候选菜单（现在是右键「选择其它程序…」）
 
-不碰 shell 的 UI，直接从注册表枚举"能打开这个扩展名的程序"：
+不碰 shell 的 UI，直接从注册表枚举"能打开这个扩展名的程序"（这条路径任何环境都能用，保留为保底入口）：
 
 1. `HKCR\.ext` 默认值 → ProgID；
 2. `HKCR\.ext\OpenWithProgids` 的每个值名 → 更多 ProgID；
 3. 每个 ProgID 取 `HKCR\<progid>`（显示名）与 `HKCR\<progid>\shell\open\command`（命令行）；
 4. 去重、跳过轻影自己；菜单标签 = `显示名　—　exe文件名`（注册表里的名字常是"可移植网络图形
    (PNG) 文件"这种类型名，看不出是哪个程序）；
-5. 末尾固定一项 **「在资源管理器中显示…」**（`ShowInFolder()`）—— 资源管理器右键的「打开方式」
-   不受提权影响，是最后的出口；
+5. 末尾固定两项：**「用系统的「打开方式」对话框…」** 与 **「在资源管理器中显示…」**（`ShowInFolder()`）；
 6. 选中后把命令里的 `%1`/`%L` 替换成加引号路径（没有占位符就追加），`CreateProcessW` 拉起。
 
-实测（本机）：菜单三项 + 分隔线 + 兜底项，点击可正常拉起对应程序。
+实测（本机）：候选项 + 分隔线 + 两个兜底项，点击可正常拉起对应程序。
 `--dump-openwith <图片> <输出.txt>` 可以不开 UI 直接看枚举结果（回归用）。
 
 **顺带修的结构问题**：自绘菜单走 `TrackPopupMenuEx(TPM_RETURNCMD)` 直接拿命令号，
-主窗口从来没有 `WM_COMMAND` 分支。现在补上了（`WndProc` 里把 `kCmdOpen..kCmdRotateCCW`
-转发给 `HandleMenuCommand`），这样屏幕阅读器、AutoHotkey 一类自动化工具有了标准入口，
-测试也能直接投递命令。
+主窗口从来没有 `WM_COMMAND` 分支。现在补上了（`WndProc` 里把
+`kCmdOpen..kCmdChooseProgram` 转发给 `HandleMenuCommand`），这样屏幕阅读器、AutoHotkey
+一类自动化工具有了标准入口，测试也能直接投递命令。**新增命令时记得扩这个范围判断。**
 
 配套工具 `tests\menucmd.cpp`（编译命令在文件头）：
 `menucmd.exe bin\PhotoLite.exe 图片 40005 2500` 会启动程序、投递命令、报告弹出的对话框
-标题与正文并自动关闭。实测：`40005` → 提权说明框 110ms、`40010` 帮助 109ms、
-`40001` 打开文件对话框 172ms —— 三条都立刻响应，不再有"过一会"。
+标题与正文并自动关闭。实测：`40010` 帮助框 109ms、`40001` 打开文件对话框 172ms。
+注意它只认 `#32770`，而 Win10 的「打开方式」选择器**不是** `#32770`，
+所以 40005 报 0 个对话框是正常的 —— 判断弹没弹请看 `tests\windowwatch.exe` 或截图。
+
+配套工具 `tests\windowwatch.exe <毫秒> [间隔] [-v]`（监视新出现的顶层窗口）、
+`tests\windowwatch.exe dump`（列出当前所有可见窗口）、
+`tests\ilprobe.exe <pid...>`（打印进程完整性级别）。
+三者都不进构建，编译命令在各自文件头。
 
 坑：跨进程 UI 检查不要在 PowerShell 里堆 P/Invoke（声明写错就白跑一轮，`Add-Type`
 还会因为重名/漏声明整段失败）。写成小 C++ 工具一次编译反复用。

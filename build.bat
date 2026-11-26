@@ -25,6 +25,31 @@ if errorlevel 1 goto :err
 echo.
 echo 构建成功: bin\PhotoLite.exe
 for %%F in (bin\PhotoLite.exe) do echo 体积: %%~zF 字节
+
+rem --- 完整性级别自检 -------------------------------------------------------
+rem 低完整性(Low IL)进程无法让 shell 拉起中完整性的宿主进程，
+rem 症状是「打开方式…」卡十几秒后报 0x80080005 (CO_E_SERVER_EXEC_FAILURE)。
+rem exe 的标签继承自所在目录，所以目录也必须修。
+set "IL_STR="
+for /f "delims=" %%L in ('icacls bin\PhotoLite.exe ^| findstr /c:"Mandatory Label"') do set "IL_STR=%%L"
+if not defined IL_STR goto :il_done
+echo 完整性: %IL_STR%
+echo %IL_STR% | findstr /c:"Low Mandatory Level" >nul
+if not errorlevel 1 goto :il_low
+echo %IL_STR% | findstr /c:"Medium Mandatory Level" >nul
+if errorlevel 1 echo 提示: 当前不是 Medium 完整性级别，若系统对话框异常请检查此项。
+goto :il_done
+:il_low
+echo.
+echo *** 警告：生成的 exe 运行在 Low 完整性级别 ***
+echo     低完整性进程无法调用 shell 的系统对话框，
+echo     「打开方式…」会卡十几秒然后报 0x80080005 (CO_E_SERVER_EXEC_FAILURE)。
+echo     修复（目录和文件都要改，否则下次编译继承回 Low）：
+echo         icacls "%~dp0bin" /setintegritylevel (OI)(CI)M
+echo         icacls "%~dp0bin\PhotoLite.exe" /setintegritylevel M
+echo.
+exit /b 2
+:il_done
 exit /b 0
 
 :err
