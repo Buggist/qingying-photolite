@@ -105,6 +105,8 @@ struct App {
     bool trackingLeave = false;
     bool menuOpen = false;
     bool titleDirty = false;
+    std::wstring hintText;      // 底部一过性提示（非模态）
+    ULONGLONG hintUntil = 0;
     ChromeTheme theme;         // 标题栏/底栏配色（注册表推导，焦点切换零开销）
     D2D1_COLOR_F rowColor{};   // 当前底栏颜色
     UINT menuMetricsDpi = 0;   // 菜单文字宽度按 DPI 缓存，避免拖动窗口时反复测量
@@ -257,6 +259,13 @@ void RefreshUiModel() {
     g.ui.canNext = g.index >= 0 && g.index + 1 < static_cast<int>(g.files.size());
     g.ui.canDelete = HasImage();
     g.ui.fitMode = g.view.fitMode;
+}
+
+// 底部一过性提示：不打断操作，2.5 秒后自己消失（打不开某个文件时用它代替弹窗）
+void ShowHint(const std::wstring& text) {
+    g.hintText = text;
+    g.hintUntil = NowMs() + 2500;
+    Repaint();
 }
 
 void UpdateTitle() {
@@ -425,7 +434,10 @@ bool LoadCurrent(int idx, bool keepView, bool quiet) {
     ComPtr<IWICFormatConverter> pixels;
     std::wstring err;
     if (!LoadImage(g.wic.Get(), g.files[idx], doc, pixels, err)) {
-        if (!quiet) {
+        if (quiet) {
+            // 翻页遇到打不开的文件：底部提示一句就过去，别用模态框打断浏览
+            ShowHint(L"打不开 " + FileNameOf(g.files[idx]));
+        } else {
             const std::wstring msg = L"无法打开这张图片：\n" + g.files[idx] + L"\n\n" + err;
             MessageBoxW(g.hwnd, msg.c_str(), PL_APP_NAME, MB_ICONWARNING | MB_OK);
         }
@@ -464,7 +476,7 @@ bool StepImage(int delta, bool wrap) {
             if (ni < 0 || ni >= n) return false;
         }
         if (ni == g.index) return false;
-        if (LoadCurrent(ni, false, step != 1)) return true;
+        if (LoadCurrent(ni, false, true)) return true;   // 翻页时打不开就跳过，只用提示条
     }
     return false;
 }
@@ -948,6 +960,11 @@ void OnPaint() {
         const RECT c = CanvasRect();
         g.renderer.DrawHint(L"把图片拖到这里\n\n或按 Ctrl+O 打开文件", static_cast<float>(c.right),
                             static_cast<float>(c.bottom));
+    }
+
+    if (!g.hintText.empty() && NowMs() < g.hintUntil) {
+        const RECT c = CanvasRect();
+        g.renderer.DrawToast(g.hintText, static_cast<float>(c.right), static_cast<float>(c.bottom));
     }
 
     if (!g.fullscreen) g.renderer.DrawMenuBar(g.ui, g.layout);
@@ -1984,6 +2001,11 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 const ULONGLONG now = NowMs();
 
                 if (g.menuOpen && g_menuOpenItem >= 0) ConsiderMenuSwitch();
+
+                if (!g.hintText.empty() && now >= g.hintUntil) {
+                    g.hintText.clear();
+                    Repaint();
+                }
 
                 if (g.slideshow && now - g.slideStart >= kSlideMs) {
                     g.slideStart = now;

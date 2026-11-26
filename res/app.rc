@@ -1,3 +1,4 @@
+#pragma code_page(65001)
 #include <windows.h>
 
 101 ICON "app.ico"
@@ -17,12 +18,12 @@ BEGIN
     BEGIN
         BLOCK "080404b0"
         BEGIN
-            VALUE "CompanyName", "PhotoLite"
-            VALUE "FileDescription", "PhotoLite image viewer"
+            VALUE "CompanyName", "轻影 PhotoLite"
+            VALUE "FileDescription", "轻影 PhotoLite 图片查看器"
             VALUE "FileVersion", "0.1.0.0"
             VALUE "InternalName", "PhotoLite"
             VALUE "OriginalFilename", "PhotoLite.exe"
-            VALUE "ProductName", "PhotoLite"
+            VALUE "ProductName", "轻影 PhotoLite"
             VALUE "ProductVersion", "0.1.0.0"
         END
     END

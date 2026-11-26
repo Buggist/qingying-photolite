@@ -484,6 +484,23 @@ void Renderer::FillRectF(const D2D1_RECT_F& rect, D2D1_COLOR_F color) {
     rt_->FillRectangle(rect, brush_.Get());
 }
 
+// 一时的提示条（例如"打不开 xxx.webp"）：底部居中、圆角胶囊，2 秒后由主程序清掉。
+// 用它代替模态对话框 —— 默认看图程序在翻页时不该被打断。
+void Renderer::DrawToast(const std::wstring& text, float width, float height) {
+    if (text.empty()) return;
+    const float s = uiScale_;
+    const float tw = MeasureText(text.c_str(), UiFont::Tip);
+    const float h = 26.0f * s;
+    const float w = tw + 24.0f * s;
+    float left = (width - w) * 0.5f;
+    if (left < 6.0f * s) left = 6.0f * s;
+    const float top = height - h - 58.0f * s;
+    const D2D1_RECT_F box = D2D1::RectF(left, top, left + w, top + h);
+    FillRoundRectF(box, h * 0.5f, Rgba(0.13f, 0.13f, 0.14f, 0.92f));
+    DrawUiText(text.c_str(), UiFont::Tip, box, Rgba(1.0f, 1.0f, 1.0f, 0.96f),
+               DWRITE_TEXT_ALIGNMENT_CENTER);
+}
+
 void Renderer::FillRoundRectF(const D2D1_RECT_F& rect, float radius, D2D1_COLOR_F color) {
     if (!rt_ || !brush_) return;
     D2D1_ROUNDED_RECT rr;

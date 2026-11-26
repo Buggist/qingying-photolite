@@ -71,6 +71,8 @@ public:
     void Clear(D2D1_COLOR_F color);
     void DrawImage(float scale, float tx, float ty, int rotation);
     void DrawHint(const std::wstring& text, float width, float height);
+    // 一时的提示条（非模态），底部居中
+    void DrawToast(const std::wstring& text, float width, float height);
     HRESULT End();
 
     // ---- 界面绘制（菜单条 / 工具条）----
