@@ -1,5 +1,6 @@
 // 轻影 PhotoLite —— 离屏自检：不开窗口，把解码 + 渲染结果写到 PNG，并输出耗时
 #include "common.h"
+#include "animation.h"
 #include "image.h"
 #include "render.h"
 
@@ -9,6 +10,7 @@
 #include <cmath>
 #include <cstdarg>
 #include <cstdio>
+#include <cstring>
 #include <cwchar>
 
 namespace {
@@ -457,9 +459,200 @@ int RunUiTest(const std::wstring& imagePath, const std::wstring& outPath, int ca
     return (saved && chk.ok) ? 0 : 9;
 }
 
+// ---------- GIF 动画 ----------
+
+namespace {
+
+std::wstring PixelText(const std::vector<BYTE>& px, UINT w, UINT h, UINT x, UINT y) {
+    if (px.empty() || x >= w || y >= h) return L"na";
+    const BYTE* p = &px[(static_cast<size_t>(y) * w + x) * 4u];
+    wchar_t buf[64];
+    swprintf(buf, 64, L"%u,%u,%u,%u", static_cast<unsigned>(p[2]), static_cast<unsigned>(p[1]),
+             static_cast<unsigned>(p[0]), static_cast<unsigned>(p[3]));
+    return buf;
+}
+
+// FNV-1a：只用来回答"这两帧是不是同一张"，不要求密码学强度
+std::wstring HashOf(const std::vector<BYTE>& px) {
+    unsigned long long v = 1469598103934665603ull;
+    for (BYTE b : px) {
+        v ^= b;
+        v *= 1099511628211ull;
+    }
+    wchar_t buf[32];
+    swprintf(buf, 32, L"%016llx", v);
+    return buf;
+}
+
+bool ReadWicBitmap(IWICBitmap* bmp, UINT w, UINT h, std::vector<BYTE>& out) {
+    WICRect rc{0, 0, static_cast<INT>(w), static_cast<INT>(h)};
+    ComPtr<IWICBitmapLock> lock;
+    if (FAILED(bmp->Lock(&rc, WICBitmapLockRead, lock.Put())) || !lock) return false;
+    UINT stride = 0;
+    UINT size = 0;
+    BYTE* data = nullptr;
+    if (FAILED(lock->GetStride(&stride)) || FAILED(lock->GetDataPointer(&size, &data)) || !data) {
+        return false;
+    }
+    out.assign(static_cast<size_t>(w) * h * 4u, 0);
+    for (UINT y = 0; y < h; ++y) {
+        memcpy(out.data() + static_cast<size_t>(y) * w * 4u, data + static_cast<size_t>(y) * stride,
+               static_cast<size_t>(w) * 4u);
+    }
+    return true;
+}
+
+}  // namespace
+
+// GIF 动画自检：合成对不对 + 渲染层是不是真把这一帧画出来了。
+// 报告里逐帧给出矩形/延时和五个采样点，文件相关的颜色断言交给 tools\test-gif.ps1。
+int RunGifTest(const std::wstring& gifPath, const std::wstring& outPath) {
+    ComPtr<IWICImagingFactory> wic;
+    if (FAILED(CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER,
+                                IID_IWICImagingFactory, wic.PutVoid())) ||
+        !wic) {
+        return 2;
+    }
+
+    Animation anim;
+    const bool opened = anim.Open(wic.Get(), gifPath);
+    UiCheck chk;
+    std::vector<std::vector<BYTE>> frames;
+
+    if (opened) {
+        const UINT count = anim.FrameCount();
+        const UINT cw = anim.Width();
+        const UINT ch = anim.Height();
+        bool allRendered = true;
+        bool delayOk = true;
+        bool rectsOk = true;
+        for (UINT i = 0; i < count; ++i) {
+            const Animation::Frame& f = anim.GetFrame(i);
+            if (f.delayMs == 0) delayOk = false;
+            if (f.width == 0 || f.height == 0 || f.left + f.width > cw || f.top + f.height > ch) {
+                rectsOk = false;
+            }
+            std::vector<BYTE> px;
+            if (!anim.RenderFrame(wic.Get(), i, px) ||
+                px.size() != static_cast<size_t>(cw) * ch * 4u) {
+                allRendered = false;
+                frames.push_back(std::vector<BYTE>());
+            } else {
+                frames.push_back(std::move(px));
+            }
+        }
+        const UINT last = count - 1;
+
+        chk.add(true, L"animation_detected");
+        chk.add(delayOk, L"every_frame_has_delay");
+        chk.add(rectsOk, L"frame_rects_inside_canvas");
+        chk.add(allRendered, L"every_frame_composites");
+        if (allRendered) {
+            chk.add(frames.front() != frames.back(), L"first_frame_differs_from_last");
+
+            // 往回跳：合成必须从头重放，结果等于顺序播放时的第 0 帧
+            std::vector<BYTE> back;
+            chk.add(anim.RenderFrame(wic.Get(), 0, back) && back == frames.front(),
+                    L"backward_jump_replays");
+
+            // 换一个实例直接跳到最后一帧：必须和一路顺序走过来的结果逐字节相同
+            Animation fresh;
+            std::vector<BYTE> direct;
+            chk.add(fresh.Open(wic.Get(), gifPath) &&
+                        fresh.RenderFrame(wic.Get(), last, direct) && direct == frames[last],
+                    L"direct_jump_matches_sequential");
+        }
+    } else {
+        // 不是动画（单帧 GIF 就是这种情况）：必须还能当静态图正常打开
+        ImageDoc doc;
+        ComPtr<IWICFormatConverter> px;
+        std::wstring err;
+        chk.add(LoadImage(wic.Get(), gifPath, doc, px, err), L"static_fallback_loads");
+    }
+
+    // 走一遍真实的 Direct2D 上传路径：把最后一帧推给渲染层，画到离屏画布上再读回来
+    bool uploadOk = false;
+    if (opened && frames.size() > 1 && !frames.back().empty()) {
+        const UINT cw = anim.Width();
+        const UINT ch = anim.Height();
+        const std::vector<BYTE>& src = frames.back();
+
+        ComPtr<IWICBitmap> canvas;
+        ComPtr<ID2D1Factory> factory;
+        ComPtr<ID2D1RenderTarget> rt;
+        D2D1_RENDER_TARGET_PROPERTIES props = D2D1::RenderTargetProperties();
+        props.dpiX = 96.0f;
+        props.dpiY = 96.0f;
+
+        Renderer renderer;
+        const bool setup =
+            SUCCEEDED(wic->CreateBitmap(cw, ch, GUID_WICPixelFormat32bppPBGRA, WICBitmapCacheOnLoad,
+                                        canvas.Put())) &&
+            canvas &&
+            SUCCEEDED(D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, IID_ID2D1Factory, nullptr,
+                                        reinterpret_cast<void**>(factory.Put()))) &&
+            factory && SUCCEEDED(factory->CreateWicBitmapRenderTarget(canvas.Get(), props, rt.Put())) &&
+            rt && renderer.Init(nullptr) && renderer.AttachTarget(rt.Get());
+
+        if (setup) {
+            renderer.SetBasePixels(std::vector<BYTE>(src), cw, ch);   // 渲染层要自己留一份
+            std::vector<BYTE> shown;
+            if (renderer.Begin()) {
+                renderer.Clear(D2D1::ColorF(0.0f, 0.0f, 0.0f, 1.0f));
+                renderer.DrawImage(1.0f, 0.0f, 0.0f, 0);
+                if (SUCCEEDED(renderer.End()) && ReadWicBitmap(canvas.Get(), cw, ch, shown)) {
+                    bool same = true;
+                    for (size_t i = 0; i + 3 < shown.size(); i += 4) {
+                        if (src[i + 3] != 255) continue;   // 透明像素底下是黑底，不参与比较
+                        if (shown[i] != src[i] || shown[i + 1] != src[i + 1] ||
+                            shown[i + 2] != src[i + 2]) {
+                            same = false;
+                            break;
+                        }
+                    }
+                    uploadOk = same;
+                }
+            }
+        }
+    }
+    if (opened) chk.add(uploadOk, L"renderer_shows_composited_frame");
+
+    FILE* f = nullptr;
+    _wfopen_s(&f, outPath.c_str(), L"wb");
+    if (f) {
+        fwprintf(f, L"file=%ls\n", gifPath.c_str());
+        fwprintf(f, L"animated=%d\n", opened ? 1 : 0);
+        if (opened) {
+            const UINT cw = anim.Width();
+            const UINT ch = anim.Height();
+            fwprintf(f, L"canvas=%ux%u\nframes=%u\n", cw, ch, anim.FrameCount());
+            for (UINT i = 0; i < anim.FrameCount(); ++i) {
+                const Animation::Frame& fr = anim.GetFrame(i);
+                const std::wstring hash = (i < frames.size() && !frames[i].empty()) ? HashOf(frames[i])
+                                                                                  : L"na";
+                fwprintf(f, L"frame%u=rect=%u,%u,%u,%u delay=%u disposal=%d hash=%ls\n", i, fr.left,
+                         fr.top, fr.width, fr.height, fr.delayMs, fr.disposal, hash.c_str());
+                // 五个采样点：左上、右上、中心、左下、右下
+                const UINT xs[] = {0, cw - 1, cw / 2, 0, cw - 1};
+                const UINT ys[] = {0, 0, ch / 2, ch - 1, ch - 1};
+                for (int s = 0; s < 5; ++s) {
+                    const std::wstring text = (i < frames.size())
+                                                  ? PixelText(frames[i], cw, ch, xs[s], ys[s])
+                                                  : std::wstring(L"na");
+                    fwprintf(f, L"sample=%u;%u,%u=%ls\n", i, xs[s], ys[s], text.c_str());
+                }
+            }
+        }
+        fwprintf(f, L"%ls", chk.log.c_str());
+        fwprintf(f, L"result=%ls\n", chk.ok ? L"ok" : L"fail");
+        fclose(f);
+    }
+
+    return chk.ok ? 0 : 9;
+}
+
 // 用隐藏窗口 + 真实 HwndRenderTarget 测首帧耗时（不显示窗口，不占前台）
-int RunBench(const std::wstring& imagePath, const std::wstring& reportPath, int canvasW, int canvasH) {
-    LARGE_INTEGER freq;
+int RunBench(const std::wstring& imagePath, const std::wstring& reportPath, int canvasW, int canvasH) {    LARGE_INTEGER freq;
     QueryPerformanceFrequency(&freq);
     const auto now = []() {
         LARGE_INTEGER t;

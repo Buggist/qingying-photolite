@@ -58,6 +58,9 @@ public:
     // 0 级 = 全分辨率（WIC 解码器）；1..kMaxMipLevel = 后台预生成的 1/2^k 级。
     // DrawImage 会按当前缩放自动挑"分辨率刚好够用"的那一级，调用方不必自己折算比例。
     void SetBaseSource(IWICBitmapSource* base);
+    // 动画：直接推一帧画布像素当 0 级。尺寸不变时原地更新位图，不重建对象；
+    // 像素自己也留一份，设备丢失后能据此重建（和金字塔各级同样的做法）。
+    void SetBasePixels(std::vector<BYTE>&& pixels, UINT width, UINT height);
     void SetDocumentSize(UINT width, UINT height);   // 没有 0 级像素时给出文档尺寸（自检用）
     bool SetLevelPixels(int level, std::vector<BYTE>&& pixels, UINT width, UINT height);
     void ClearLevels();
@@ -139,6 +142,11 @@ private:
     ComPtr<IWICBitmapSource> baseSrc_;
     ComPtr<ID2D1Bitmap> baseBitmap_;
     bool baseDirty_ = true;
+
+    // 0 级走"推像素"这条路时（动画）的像素副本与尺寸
+    std::vector<BYTE> basePixels_;
+    UINT basePixelsW_ = 0;
+    UINT basePixelsH_ = 0;
 
     // 文档像素尺寸（各级宽度、命中级别都以它为基准）
     UINT docW_ = 0;

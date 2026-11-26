@@ -270,6 +270,9 @@ bool Renderer::Resize(UINT width, UINT height) {
 
 void Renderer::SetBaseSource(IWICBitmapSource* base) {
     baseSrc_.Set(base);
+    basePixels_.clear();
+    basePixelsW_ = 0;
+    basePixelsH_ = 0;
     baseBitmap_.Reset();
     baseDirty_ = true;
 
@@ -284,6 +287,22 @@ void Renderer::SetBaseSource(IWICBitmapSource* base) {
         docW_ = 0;
         docH_ = 0;
     }
+    if (rt_) EnsureBitmaps();
+}
+
+void Renderer::SetBasePixels(std::vector<BYTE>&& pixels, UINT width, UINT height) {
+    if (width == 0 || height == 0) return;
+    if (pixels.size() < static_cast<size_t>(width) * 4u * height) return;
+
+    baseSrc_.Reset();
+    const bool sameSize = (basePixelsW_ == width && basePixelsH_ == height);
+    basePixels_ = std::move(pixels);
+    basePixelsW_ = width;
+    basePixelsH_ = height;
+    docW_ = width;
+    docH_ = height;
+    if (!sameSize) baseBitmap_.Reset();   // 尺寸变了只能重建；否则原地更新
+    baseDirty_ = true;
     if (rt_) EnsureBitmaps();
 }
 
@@ -362,10 +381,27 @@ bool Renderer::EnsureBitmaps() {
     D2D1_BITMAP_PROPERTIES props = D2D1::BitmapProperties(
         D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED), 96.0f, 96.0f);
 
-    // 0 级：全分辨率
-    if (baseDirty_ && baseSrc_ && !baseBitmap_) {
+    // 0 级：全分辨率（静态图来自 WIC 解码器，动画来自每帧推上来的像素）
+    if (baseDirty_ && !baseBitmap_) {
         baseDirty_ = false;
-        if (FAILED(rt_->CreateBitmapFromWicBitmap(baseSrc_.Get(), &props, baseBitmap_.Put()))) {
+        if (baseSrc_) {
+            if (FAILED(rt_->CreateBitmapFromWicBitmap(baseSrc_.Get(), &props, baseBitmap_.Put()))) {
+                baseBitmap_.Reset();
+            }
+        } else if (!basePixels_.empty() && basePixelsW_ && basePixelsH_) {
+            if (FAILED(rt_->CreateBitmap(D2D1::SizeU(basePixelsW_, basePixelsH_), basePixels_.data(),
+                                         basePixelsW_ * 4u, props, baseBitmap_.Put()))) {
+                baseBitmap_.Reset();
+            }
+        }
+    } else if (baseDirty_ && baseBitmap_) {
+        // 动画换帧：尺寸没变，直接往现有位图里写，省掉一次对象创建
+        baseDirty_ = false;
+        if (!baseSrc_ && !basePixels_.empty() && basePixelsW_ && basePixelsH_) {
+            if (FAILED(baseBitmap_->CopyFromMemory(nullptr, basePixels_.data(), basePixelsW_ * 4u))) {
+                baseBitmap_.Reset();
+            }
+        } else if (!baseSrc_) {
             baseBitmap_.Reset();
         }
     }

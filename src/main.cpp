@@ -1,6 +1,7 @@
 // 轻影 PhotoLite —— 主程序：窗口、输入、文件操作
 #include "common.h"
 #include "image.h"
+#include "animation.h"
 #include "cursors.h"
 #include "mip.h"
 #include "pixels.h"
@@ -17,6 +18,7 @@
 
 #include <cmath>
 #include <cstdlib>
+#include <cstring>
 #include <cwchar>
 #include <cwctype>
 #include <cstdio>
@@ -26,6 +28,7 @@ namespace {
 const wchar_t* kClassName = L"PhotoLiteMain";
 const UINT_PTR kTimerTick = 1;
 const UINT kTickMs = 70;
+const UINT_PTR kTimerAnim = 2;   // GIF 逐帧播放（按帧自己的延时重排）
 
 const int kSlideMs = 4000;
 const ULONGLONG kTooltipDelayMs = 550;   // 悬停多久出提示
@@ -73,8 +76,17 @@ struct App {
     MipChain pyramid;           // 1/2^k 各级降采样图，加载后在后台一次建好
 
     ImageDoc doc;
-    ComPtr<IWICFormatConverter> full;
+    ComPtr<IWICBitmapSource> full;      // 当前显示的像素来源（静态图是解码器，动画是一张画布位图）
     int pyramidLevels = 0;      // 已上传到渲染层的级别数（诊断用）
+
+    // 多帧 GIF
+    Animation anim;
+    ComPtr<IWICBitmap> animCanvas;      // 当前帧（画布尺寸）；保存 / 复制直接读它
+    UINT animIndex = 0;
+    bool animTimer = false;
+    ULONGLONG animStart = 0;
+    ULONGLONG animShownAt = 0;          // 这一帧是什么时候真正画出来的（算下一帧的到期时刻用）
+    ULONGLONG animDue = 0;              // 这一帧应该在什么时候换掉（绝对时刻，用来抵消定时器粒度）
 
     View view;
     int rotation = 0;
@@ -124,6 +136,7 @@ struct App {
 App g;
 
 void SavePrefs();   // 定义在 ini 段落（窗口状态附近）
+void ReleaseFileHandles();   // 定义在保存段落：删/改名前必须先放掉自己的解码器
 
 // 测试用：跳过“无法回收站，是否永久删除”的确认框
 bool gAutoConfirmDelete = false;
@@ -399,11 +412,100 @@ void SetZoomAbsolute(float scale) {
     MarkViewChanged();
 }
 
+// ---------- GIF 动画 ----------
+
+void StopAnimation() {
+    if (g.animTimer) {
+        KillTimer(g.hwnd, kTimerAnim);
+        g.animTimer = false;
+    }
+}
+
+// 把这一帧同步进 g.animCanvas —— 保存 / 复制读的就是它；同时推给渲染层。
+// 两处必须是同一份像素，否则会"看到第 8 帧、存下来第 3 帧"。
+bool SyncAnimCanvas(const std::vector<BYTE>& pixels, UINT w, UINT h) {
+    const UINT stride = w * 4u;
+    if (!g.animCanvas) {
+        g.wic->CreateBitmap(w, h, GUID_WICPixelFormat32bppPBGRA, WICBitmapCacheOnLoad,
+                            g.animCanvas.Put());
+    }
+    if (g.animCanvas) {
+        WICRect rc{0, 0, static_cast<INT>(w), static_cast<INT>(h)};
+        ComPtr<IWICBitmapLock> lock;
+        if (SUCCEEDED(g.animCanvas->Lock(&rc, WICBitmapLockWrite, lock.Put())) && lock) {
+            BYTE* dst = nullptr;
+            UINT cap = 0;
+            UINT lockStride = 0;
+            if (SUCCEEDED(lock->GetDataPointer(&cap, &dst)) && dst &&
+                SUCCEEDED(lock->GetStride(&lockStride)) && lockStride >= stride) {
+                for (UINT y = 0; y < h; ++y) {
+                    memcpy(dst + static_cast<size_t>(y) * lockStride,
+                           pixels.data() + static_cast<size_t>(y) * stride, stride);
+                }
+                return true;
+            }
+        }
+        g.animCanvas.Reset();   // 锁不上就整张重建，绝不留下"画的和存的不一样"
+    }
+    return SUCCEEDED(g.wic->CreateBitmapFromMemory(w, h, GUID_WICPixelFormat32bppPBGRA, stride,
+                                                   static_cast<UINT>(pixels.size()),
+                                                   const_cast<BYTE*>(pixels.data()),
+                                                   g.animCanvas.Put()));
+}
+
+bool ShowAnimationFrame(UINT index) {
+    std::vector<BYTE> pixels;
+    if (!g.anim.RenderFrame(g.wic.Get(), index, pixels)) return false;
+
+    const UINT w = g.anim.Width();
+    const UINT h = g.anim.Height();
+    if (!SyncAnimCanvas(pixels, w, h)) return false;
+
+    g.animIndex = index;
+    g.full.Set(g.animCanvas.Get());
+    g.renderer.SetBasePixels(std::move(pixels), w, h);
+    g.animShownAt = NowMs();   // 这一帧从这一刻起算停留时间
+
+    if (gVerbose && index > 0) {
+        LogTest(L"anim: frame=" + std::to_wstring(index) + L"/" +
+                std::to_wstring(g.anim.FrameCount()) + L" delay=" +
+                std::to_wstring(g.anim.DelayMs(index)) + L" elapsed=" +
+                std::to_wstring(NowMs() - g.animStart));
+    }
+    Repaint();
+    return true;
+}
+
+// 下一次换帧的等待时间 = 到期时刻 - 现在。
+// 到期时刻是"上一帧的到期时刻 + 这一帧的延时"，而不是"画完这一帧的时刻 + 延时"：
+// SetTimer 的粒度（约 15.6ms）会让每次换帧都晚一点点，用绝对时刻累计就不会越播越慢。
+void ArmAnimTimer(UINT delayMs) {
+    const ULONGLONG now = NowMs();
+    const ULONGLONG base = (g.animDue != 0) ? g.animDue : now;
+    ULONGLONG due = base + delayMs;
+    if (due <= now) due = now + delayMs;   // 落后太多（最小化过、机器卡过）就不补帧，从现在重新起算
+    g.animDue = due;
+    const UINT wait = (due > now) ? static_cast<UINT>(due - now) : 1u;
+    SetTimer(g.hwnd, kTimerAnim, wait, nullptr);
+    g.animTimer = true;
+}
+
+// 起表：先等第 0 帧自己的延时，之后每换一帧都按那一帧的延时重排
+void StartAnimation() {
+    StopAnimation();
+    g.animIndex = 0;
+    g.animStart = NowMs();
+    if (!g.anim.Valid() || !HasImage() || !g.hwnd) return;
+    g.animDue = g.animShownAt != 0 ? g.animShownAt : g.animStart;
+    ArmAnimTimer(g.anim.DelayMs(0));
+}
+
 // 换图后立刻规划整套金字塔：从 1/2 一直到 1/2^8（受体积预算限制）。
 // 之后缩放只是"换用哪一级"，不需要再计算、更不需要等待。
 void SchedulePyramid() {
     if (!HasImage()) return;
     if (g.doc.path.empty()) return;   // 从剪贴板粘贴来的图没有文件可读，只用全分辨率那一级
+    if (g.anim.Valid()) return;       // 动画每帧都是整张画布，逐帧建金字塔只会白烧 CPU
     g.pyramidLevels = 0;
     g.pyramid.Plan(g.doc.path, g.doc.width, g.doc.height, MipChain::kMaxPlanLevel);
 }
@@ -417,6 +519,9 @@ void SetFullSourceToRenderer() {
 void ClearImage() {
     g.index = -1;
     g.files.clear();
+    StopAnimation();
+    g.anim.Close();
+    g.animCanvas.Reset();
     g.doc = ImageDoc{};
     g.full.Reset();
     g.pyramid.Cancel();
@@ -430,10 +535,22 @@ void ClearImage() {
 bool LoadCurrent(int idx, bool keepView, bool quiet) {
     if (idx < 0 || idx >= static_cast<int>(g.files.size())) return false;
 
+    // 先把新图完整读出来，成了再换掉屏幕上的内容 —— 中途失败不能把正在看的图弄没
     ImageDoc doc;
     ComPtr<IWICFormatConverter> pixels;
     std::wstring err;
-    if (!LoadImage(g.wic.Get(), g.files[idx], doc, pixels, err)) {
+
+    // GIF 先按"多帧"试一次：确实是动画就走合成路径，第 0 帧由合成本身给出，
+    // 不必先整帧解码一遍再丢掉。
+    Animation opening;
+    const bool animated = opening.Open(g.wic.Get(), g.files[idx]);
+    if (animated) {
+        doc.path = g.files[idx];
+        doc.exifOrientation = 1;     // GIF 没有 EXIF 方向
+        doc.initialRotation = 0;
+        doc.width = opening.Width();
+        doc.height = opening.Height();
+    } else if (!LoadImage(g.wic.Get(), g.files[idx], doc, pixels, err)) {
         if (quiet) {
             // 翻页遇到打不开的文件：底部提示一句就过去，别用模态框打断浏览
             ShowHint(L"打不开 " + FileNameOf(g.files[idx]));
@@ -444,12 +561,28 @@ bool LoadCurrent(int idx, bool keepView, bool quiet) {
         return false;
     }
 
+    StopAnimation();
+    g.anim = std::move(opening);
     g.index = idx;
     g.doc = doc;
-    g.full = std::move(pixels);
     g.rotation = doc.initialRotation;
     g.pyramid.Cancel();
-    SetFullSourceToRenderer();
+    g.pyramidLevels = 0;
+
+    if (g.anim.Valid()) {
+        g.full.Reset();
+        g.animCanvas.Reset();
+        g.renderer.ClearLevels();
+        g.renderer.SetBaseSource(nullptr);
+        if (!ShowAnimationFrame(0)) {
+            ShowHint(L"这段动画放不出来：" + FileNameOf(g.files[idx]));
+        }
+    } else {
+        g.anim.Close();
+        g.animCanvas.Reset();
+        g.full.Set(pixels.Get());
+        SetFullSourceToRenderer();
+    }
 
     if (keepView) {
         ClampView();
@@ -458,6 +591,7 @@ bool LoadCurrent(int idx, bool keepView, bool quiet) {
         LayoutFit();
     }
     SchedulePyramid();
+    StartAnimation();
     UpdateTitle();
     Repaint();
     return true;
@@ -608,12 +742,8 @@ void DeleteCurrent() {
 
     const std::wstring path = g.files[g.index];
 
-    // 正在显示的图片持有文件句柄：解码器和后台金字塔的解码器都要先放掉
-    g.full.Reset();
-    g.pyramid.CancelAndWait();
-    g.pyramidLevels = 0;
-    g.renderer.ClearLevels();
-    g.renderer.SetBaseSource(nullptr);
+    // 正在显示的图片持有文件句柄：解码器（含动画那一份）和后台金字塔的解码器都要先放掉
+    ReleaseFileHandles();
 
     bool removedOk = gSkipRecycle ? false : RecycleFile(path);
     if (!removedOk && !gAutoConfirmDelete) {
@@ -912,11 +1042,7 @@ void RenameCurrent() {
     const std::wstring newPath = dir.empty() ? newName : (dir + L"\\" + newName);
 
     // 同样要先放掉文件句柄（解码器 + 后台金字塔的解码器），否则改名会失败
-    g.full.Reset();
-    g.pyramid.CancelAndWait();
-    g.pyramidLevels = 0;
-    g.renderer.ClearLevels();
-    g.renderer.SetBaseSource(nullptr);
+    ReleaseFileHandles();
 
     if (!MoveFileW(oldPath.c_str(), newPath.c_str())) {
         const DWORD e = GetLastError();
@@ -1202,9 +1328,12 @@ void RotateBy(int degrees) {
 
 // ---------- 保存 / 另存为 / 粘贴 ----------
 
-// 放掉我们自己对文件的占用：解码器（g.full）、后台金字塔的解码器、渲染层里的位图。
-// 写文件、替换文件之前必须调用，否则会被自己的句柄挡住。
+// 放掉我们自己对文件的占用：静态图解码器（g.full）、动画解码器、后台金字塔的解码器、
+// 渲染层里的位图。写文件、替换文件、删文件、改名之前必须调用，否则会被自己的句柄挡住。
 void ReleaseFileHandles() {
+    StopAnimation();
+    g.anim.Close();
+    g.animCanvas.Reset();
     g.full.Reset();
     g.pyramid.CancelAndWait();
     g.pyramidLevels = 0;
@@ -1319,26 +1448,29 @@ void SaveImageAs() {
         L"BMP 图片 (*.bmp)\0*.bmp\0"
         L"TIFF 图片 (*.tif)\0*.tif;*.tiff\0";
 
-    // 按当前格式选默认过滤器；不认识的格式就默认 PNG（无损）
+    // 按当前格式选默认过滤器：能写的照搬，写不了的（GIF / WebP / HEIC…）默认 PNG。
+    // 建议文件名也跟着换扩展名，否则用户一按"保存"就会被"这个扩展名写不了"挡回来。
     const int dot = static_cast<int>(suggested.find_last_of(L'.'));
     std::wstring ext = dot >= 0 ? suggested.substr(dot) : std::wstring();
     for (wchar_t& c : ext) c = static_cast<wchar_t>(towlower(c));
     DWORD filterIndex = 1;
     if (ext == L".jpg" || ext == L".jpeg" || ext == L".jpe" || ext == L".jfif") {
         filterIndex = 2;
-        if (dot < 0) ext = L".jpg";
     } else if (ext == L".bmp" || ext == L".dib") {
         filterIndex = 3;
-        if (dot < 0) ext = L".bmp";
     } else if (ext == L".tif" || ext == L".tiff") {
         filterIndex = 4;
-        if (dot < 0) ext = L".tif";
-    } else {
+    } else if (!CanEncodeExtension(ext)) {
         filterIndex = 1;
-        if (dot < 0) {
-            ext = L".png";
-            wcsncat(fileBuf, L".png", MAX_PATH * 2 - wcslen(fileBuf) - 1);
+        ext = L".png";
+        std::wstring name = fileBuf;
+        const size_t lastDot = name.find_last_of(L'.');
+        const size_t lastSep = name.find_last_of(L"\\/");
+        if (lastDot != std::wstring::npos && (lastSep == std::wstring::npos || lastDot > lastSep)) {
+            name.resize(lastDot);
         }
+        name += L".png";
+        wcsncpy(fileBuf, name.c_str(), MAX_PATH * 2 - 1);
     }
 
     OPENFILENAMEW ofn{};
@@ -1406,10 +1538,13 @@ void PasteFromClipboard() {
     }
 
     // 剪贴板图片没有对应的文件：清空文件列表，标题显示"剪贴板图片"，保存走另存为
+    StopAnimation();
+    g.anim.Close();
+    g.animCanvas.Reset();
     g.files.clear();
     g.index = -1;
     g.doc = doc;
-    g.full = std::move(pixels);
+    g.full.Set(pixels.Get());
     g.rotation = 0;
     g.pyramid.Cancel();
     g.pyramidLevels = 0;
@@ -1997,6 +2132,23 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             return 0;
 
         case WM_TIMER:
+            if (wp == kTimerAnim) {
+                if (!g.anim.Valid() || !HasImage()) {
+                    StopAnimation();
+                    return 0;
+                }
+                // 最小化 / 藏在后面时不解码：看不见的动画只是白烧 CPU
+                if (IsIconic(hwnd) || !IsWindowVisible(hwnd)) {
+                    g.animDue = NowMs();   // 恢复显示后从"现在"重新计时，别一口气补帧
+                    SetTimer(hwnd, kTimerAnim, 500, nullptr);
+                    return 0;
+                }
+                const UINT count = g.anim.FrameCount();
+                const UINT next = (g.animIndex + 1) % count;
+                ShowAnimationFrame(next);
+                ArmAnimTimer(g.anim.DelayMs(next));
+                return 0;
+            }
             if (wp == kTimerTick) {
                 const ULONGLONG now = NowMs();
 
@@ -2385,6 +2537,8 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         case WM_DESTROY:
             DestroyCursors();
             KillTimer(hwnd, kTimerTick);
+            StopAnimation();
+            g.anim.Close();
             g.pyramid.Shutdown();
             DragAcceptFiles(hwnd, FALSE);
             PostQuitMessage(0);
@@ -2458,6 +2612,15 @@ int WINAPI WinMain(HINSTANCE inst, HINSTANCE, LPSTR, int) {
         if (argc >= 7) mode = _wtoi(argv[6]);
         if (argc >= 8) uiScale = static_cast<float>(_wtof(argv[7]));
         const int rc = RunUiTest(argv[2], argv[3], cw, ch, mode, uiScale);
+        LocalFree(argv);
+        g.wic.Reset();
+        CoUninitialize();
+        return rc;
+    }
+
+    // GIF 动画自检：--test-gif <文件.gif> <报告.txt>
+    if (argc >= 4 && _wcsicmp(argv[1], L"--test-gif") == 0) {
+        const int rc = RunGifTest(argv[2], argv[3]);
         LocalFree(argv);
         g.wic.Reset();
         CoUninitialize();

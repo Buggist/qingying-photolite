@@ -16,3 +16,7 @@ int RunBench(const std::wstring& imagePath, const std::wstring& reportPath, int 
 // 除 PNG 外还会写同名 .txt（布局数值 + 一组自洽性检查）。
 int RunUiTest(const std::wstring& imagePath, const std::wstring& outPath, int canvasW, int canvasH,
               int mode, float uiScale);
+
+// GIF 动画自检：逐帧合成（子矩形 / disposal / 透明）是否正确，渲染层是否真把这一帧画出来。
+// 报告写成 UTF-16 文本，逐帧给出矩形、延时与采样点；文件相关的颜色断言在 tools\test-gif.ps1 里。
+int RunGifTest(const std::wstring& gifPath, const std::wstring& outPath);
