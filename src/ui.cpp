@@ -48,8 +48,8 @@ UiLayout ComputeLayout(int clientW, int clientH, float scale, bool fullscreen, b
         layout.hasMenuBar = false;
     }
 
-    // 底部工具条独占一行；幻灯片时让出整屏
-    const float rowH = slideshow ? 0.0f : kToolbarRowH * s;
+    // 底部工具条独占一行；幻灯片时也保留这一行，但只放三颗有用的按钮
+    const float rowH = kToolbarRowH * s;
     layout.hasToolbarRow = rowH > 0.0f;
 
     const float canvasBottom = ch - rowH;
@@ -58,26 +58,43 @@ UiLayout ComputeLayout(int clientW, int clientH, float scale, bool fullscreen, b
     layout.toolbarRow = RECT{0, static_cast<LONG>(std::lround(canvasBottom)),
                              static_cast<LONG>(std::lround(cw)), static_cast<LONG>(std::lround(ch))};
 
+    // 幻灯片只排「上一张 / 幻灯片 / 下一张」，其余按钮留空矩形（不画、也点不到）
+    const int kSlideOrder[] = {static_cast<int>(ToolBtn::Prev), static_cast<int>(ToolBtn::Play),
+                               static_cast<int>(ToolBtn::Next)};
+    int order[static_cast<int>(ToolBtn::Count)];
+    int n = 0;
+    if (slideshow) {
+        for (int i = 0; i < 3; ++i) order[n++] = kSlideOrder[i];
+    } else {
+        for (int i = 0; i < static_cast<int>(ToolBtn::Count); ++i) order[n++] = i;
+    }
+
     // 胶囊在行内水平居中、垂直居中
     const float barH = kToolbarH * s;
     const float btn = kToolbarBtn * s;
     const float center = kToolbarCenter * s;
     const float gap = kToolbarGap * s;
     const float pad = kToolbarPad * s;
-    const int count = static_cast<int>(ToolBtn::Count);
 
-    float total = pad * 2.0f + center + btn * static_cast<float>(count - 1) +
-                  gap * static_cast<float>(count - 1);
+    float total = pad * 2.0f;
+    for (int i = 0; i < n; ++i) {
+        if (i > 0) total += gap;
+        total += (order[i] == static_cast<int>(ToolBtn::Play)) ? center : btn;
+    }
     const float left = (cw - total) * 0.5f;
     const float barTop = canvasBottom + (rowH - barH) * 0.5f;
 
     layout.toolbar = D2D1::RectF(left, barTop, left + total, barTop + barH);
 
+    for (int i = 0; i < static_cast<int>(ToolBtn::Count); ++i) {
+        layout.buttons[i] = D2D1::RectF(0.0f, 0.0f, 0.0f, 0.0f);   // 空 = 本次不显示
+    }
+
     float x = left + pad;
     const float cy = barTop + barH * 0.5f;
-    for (int i = 0; i < count; ++i) {
-        const float w = (i == static_cast<int>(ToolBtn::Play)) ? center : btn;
-        layout.buttons[i] = D2D1::RectF(x, cy - w * 0.5f, x + w, cy + w * 0.5f);
+    for (int i = 0; i < n; ++i) {
+        const float w = (order[i] == static_cast<int>(ToolBtn::Play)) ? center : btn;
+        layout.buttons[order[i]] = D2D1::RectF(x, cy - w * 0.5f, x + w, cy + w * 0.5f);
         x += w + gap;
     }
 

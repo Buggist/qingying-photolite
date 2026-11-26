@@ -276,11 +276,12 @@ int RunUiTest(const std::wstring& imagePath, const std::wstring& outPath, int ca
     const bool hasImage = !imagePath.empty() && LoadImage(wic.Get(), imagePath, doc, pixels, err);
 
     const bool fullscreen = (mode == 1);
+    const bool slideshow = (mode == 3);   // 3 = 幻灯片：底部只留三颗按钮
     const float s = uiScale;
     // 字体也按同一 scale 重建，否则测出来的文字宽度和真机不一致
     renderer.SetUiScale(s);
 
-    UiLayout layout = ComputeLayout(canvasW, canvasH, s, fullscreen, false,
+    UiLayout layout = ComputeLayout(canvasW, canvasH, s, fullscreen, slideshow,
                                     renderer.MeasureText(L"文件(F)", UiFont::Menu),
                                     renderer.MeasureText(L"打开(O)", UiFont::Menu),
                                     renderer.MeasureText(L"设置(S)", UiFont::Menu));
@@ -307,6 +308,26 @@ int RunUiTest(const std::wstring& imagePath, const std::wstring& outPath, int ca
                 layout.toolbar.bottom <= static_cast<float>(canvasH),
             L"toolbar_inside_its_row");
 
+    // 幻灯片：只显示 上一张 / 幻灯片 / 下一张；而且胶囊必须整个落在窗口里
+    // （曾经的 bug 就是这里：行高被算成 0，胶囊正好卡在窗口下边缘，露一半）
+    if (slideshow) {
+        int shown = 0;
+        for (int i = 0; i < static_cast<int>(ToolBtn::Count); ++i) {
+            const D2D1_RECT_F& b = layout.buttons[i];
+            if (b.right > b.left && b.bottom > b.top) ++shown;
+        }
+        chk.add(shown == 3, L"slideshow_three_buttons");
+        chk.add(layout.buttons[static_cast<int>(ToolBtn::ZoomIn)].right == 0.0f,
+                L"slideshow_hides_zoom");
+        chk.add(layout.buttons[static_cast<int>(ToolBtn::Delete)].right == 0.0f,
+                L"slideshow_hides_delete");
+        chk.add(layout.toolbar.top >= 0.0f &&
+                    layout.toolbar.bottom <= static_cast<float>(canvasH),
+                L"slideshow_toolbar_fully_visible");
+        chk.add(layout.canvas.bottom <= layout.toolbar.top,
+                L"slideshow_canvas_above_toolbar");
+    }
+
     // 按钮几何：水平方向两两不重叠；普通钮完全落在胶囊内；
     // 播放钮是"悬浮圆"（直径大于胶囊高度，这是设计本身），只要求竖直居中且在底栏行内。
     const int count = static_cast<int>(ToolBtn::Count);
@@ -315,9 +336,13 @@ int RunUiTest(const std::wstring& imagePath, const std::wstring& outPath, int ca
     bool noOverlap = true;
     bool hitOk = true;
     bool boxesOk = true;
+    float lastRight = -1.0f;
     for (int i = 0; i < count; ++i) {
         const D2D1_RECT_F& b = layout.buttons[i];
-        if (i > 0 && b.left < layout.buttons[i - 1].right - 0.01f) noOverlap = false;
+        // 空矩形 = 这一档不显示（幻灯片只留三颗），跳过它，别把它当成"重叠/太小的按钮"
+        if (b.right <= b.left || b.bottom <= b.top) continue;
+        if (lastRight >= 0.0f && b.left < lastRight - 0.01f) noOverlap = false;
+        lastRight = b.right;
 
         if (i != play) {
             if (b.left < layout.toolbar.left || b.right > layout.toolbar.right ||
@@ -351,6 +376,7 @@ int RunUiTest(const std::wstring& imagePath, const std::wstring& outPath, int ca
     bool iconsFit = true;
     for (int i = 0; i < count; ++i) {
         const D2D1_RECT_F& b = layout.buttons[i];
+        if (b.right <= b.left || b.bottom <= b.top) continue;   // 不显示的按钮不参与
         if (b.right - b.left < 24.0f * s || b.bottom - b.top < 24.0f * s) iconsFit = false;
     }
     chk.add(iconsFit, L"tool_buttons_big_enough_for_icons");
@@ -359,6 +385,7 @@ int RunUiTest(const std::wstring& imagePath, const std::wstring& outPath, int ca
 
     UiModel model;
     model.fullscreen = fullscreen;
+    model.slideshow = slideshow;
     model.hasImage = hasImage;
     model.canPrev = true;
     model.canNext = true;

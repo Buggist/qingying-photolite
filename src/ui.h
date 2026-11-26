@@ -55,7 +55,8 @@ struct UiLayout {
 };
 
 // fileW/openW/settingsW 是菜单文字实测宽度（由渲染层测量后传入）
-// 工具条独占底部一行，不覆盖图片；幻灯片时不占行
+// 工具条独占底部一行，不覆盖图片；幻灯片时这一行只放「上一张 / 幻灯片 / 下一张」，
+// 其余按钮的矩形留空（渲染与命中测试都会跳过空矩形）。
 UiLayout ComputeLayout(int clientW, int clientH, float scale, bool fullscreen, bool slideshow,
                        float fileW, float openW, float settingsW);
 

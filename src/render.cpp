@@ -687,12 +687,14 @@ void Renderer::DrawToolBar(const UiModel& ui, const UiLayout& layout) {
     FillRoundRectF(bar, barH * 0.5f, Rgba(0.235f, 0.235f, 0.243f, 1.0f));
 
     for (int i = 0; i < static_cast<int>(ToolBtn::Count); ++i) {
+        const D2D1_RECT_F& b = layout.buttons[i];
+        // 空矩形 = 这一档不显示这颗按钮（幻灯片模式下只留上一张 / 幻灯片 / 下一张）
+        if (b.right <= b.left || b.bottom <= b.top) continue;
+
         bool enabled = true;
         if (i == static_cast<int>(ToolBtn::Prev)) enabled = ui.canPrev;
         if (i == static_cast<int>(ToolBtn::Next)) enabled = ui.canNext;
         if (i == static_cast<int>(ToolBtn::Delete)) enabled = ui.canDelete;
-
-        const D2D1_RECT_F& b = layout.buttons[i];
 
         if (i != static_cast<int>(ToolBtn::Play)) {
             if (i == ui.pressedBtn) {
@@ -720,7 +722,15 @@ void Renderer::DrawToolBar(const UiModel& ui, const UiLayout& layout) {
             if (i == ui.hoverBtn) {
                 FillCircleF(cx, cy, r, Rgba(1.0f, 1.0f, 1.0f, 0.12f * a));
             }
-            DrawToolIcon(i, b, Rgba(1.0f, 1.0f, 1.0f, a));
+            if (ui.slideshow) {
+                // 放映中：方块 = 停止（再点一下退出放映）
+                const float side = r * 0.60f;
+                FillRectF(D2D1::RectF(cx - side * 0.5f, cy - side * 0.5f, cx + side * 0.5f,
+                                      cy + side * 0.5f),
+                          Rgba(1.0f, 1.0f, 1.0f, a));
+            } else {
+                DrawToolIcon(i, b, Rgba(1.0f, 1.0f, 1.0f, a));
+            }
         } else {
             DrawToolIcon(i, b, iconColor);
         }
@@ -728,7 +738,9 @@ void Renderer::DrawToolBar(const UiModel& ui, const UiLayout& layout) {
 
     // 悬停提示气泡
     if (ui.tipBtn >= 0 && ui.tipBtn < static_cast<int>(ToolBtn::Count)) {
-        const wchar_t* label = ToolButtonLabel(ui.tipBtn, ui.fitMode);
+        const wchar_t* label = (ui.slideshow && ui.tipBtn == static_cast<int>(ToolBtn::Play))
+                                   ? L"停止放映"
+                                   : ToolButtonLabel(ui.tipBtn, ui.fitMode);
         if (label[0]) {
             const float tw = MeasureText(label, UiFont::Tip);
             const float tipH = 24.0f * s;

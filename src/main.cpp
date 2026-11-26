@@ -454,6 +454,7 @@ bool LoadCurrent(int idx, bool keepView, bool quiet) {
 bool StepImage(int delta, bool wrap) {
     const int n = static_cast<int>(g.files.size());
     if (n == 0 || g.index < 0) return false;
+    if (g.slideshow) g.slideStart = NowMs();   // 手动翻页后重新计时
     for (int step = 1; step <= n; ++step) {
         int ni = g.index + delta * step;
         if (wrap) {
@@ -1150,7 +1151,8 @@ void ShowHelpDialog() {
                 L"双击：在「适应窗口」和「实际大小」之间切换\n"
                 L"R / Shift+R：顺时针 / 逆时针旋转\n"
                 L"← →：上一张 / 下一张\n"
-                L"F11：全屏　F5：幻灯片　F2：重命名　Delete：删除\n"
+                L"F11：全屏　空格 / F5：进入或退出幻灯片　F2：重命名　Delete：删除\n"
+                L"幻灯片中：← → 翻页，空格 / Esc 退出（别的键不会打断放映）\n"
                 L"Ctrl+O：打开文件　Ctrl+C：复制图片　Ctrl+V：粘贴剪贴板里的图片\n"
                 L"Ctrl+S：保存（把转过的朝向写进文件，尽量不重新编码）\n"
                 L"Ctrl+Shift+S：另存为\n\n"
@@ -1608,10 +1610,18 @@ void ShowContextMenu(int x, int y) {
     if (cmd) HandleMenuCommand(cmd);
 }
 
-void ToggleSlideshow() {
-    if (!HasImage()) return;
-    g.slideshow = !g.slideshow;
+// 幻灯片开/关的唯一入口：状态、计时、布局、视图一次改完。
+// 以前"按键退出"的分支直接改 g.slideshow，没重算布局，于是底部工具条停在
+// 幻灯片时的几何上（固定行高没了 → 工具条正好卡在窗口下边缘，露一半）。
+void SetSlideshow(bool on) {
+    if (on && !HasImage()) return;
+    if (g.slideshow == on) return;
+    g.slideshow = on;
     g.slideStart = NowMs();
+    g.ui.hoverBtn = -1;
+    g.ui.pressedBtn = -1;
+    g.ui.tipBtn = -1;
+    g.titleDirty = true;
     UpdateLayout();
     if (g.view.fitMode) {
         LayoutFit();
@@ -1621,6 +1631,8 @@ void ToggleSlideshow() {
     }
     Repaint();
 }
+
+void ToggleSlideshow() { SetSlideshow(!g.slideshow); }
 // 工具条按钮动作
 void RunToolButton(int btn) {
     switch (static_cast<ToolBtn>(btn)) {
@@ -2136,9 +2148,38 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             const bool shift = (GetKeyState(VK_SHIFT) & 0x8000) != 0;
             g.lastInput = NowMs();
 
-            if (g.slideshow && wp != VK_F5) {
-                g.slideshow = false;
-                Repaint();
+            // 幻灯片里的键盘：翻页键不再退出放映（原版照片查看器就是这样），
+            // 只有 空格 / Esc / F5 退出；其它键（例如截图键）什么都不做，
+            // 免得"按了别的键 → 退出 → 布局没跟上"这种半截状态。
+            if (g.slideshow) {
+                switch (wp) {
+                    case VK_SPACE:
+                    case VK_ESCAPE:
+                    case VK_F5:
+                        SetSlideshow(false);
+                        return 0;
+                    case VK_LEFT:
+                    case VK_PRIOR:
+                        StepImage(-1, false);
+                        return 0;
+                    case VK_RIGHT:
+                    case VK_NEXT:
+                        StepImage(1, false);
+                        return 0;
+                    case VK_HOME:
+                        LoadCurrent(0, false, false);
+                        return 0;
+                    case VK_END:
+                        if (!g.files.empty()) {
+                            LoadCurrent(static_cast<int>(g.files.size()) - 1, false, false);
+                        }
+                        return 0;
+                    case VK_F11:
+                        ToggleFullscreen();
+                        return 0;
+                    default:
+                        return 0;
+                }
             }
 
             switch (wp) {
@@ -2156,9 +2197,12 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                     return 0;
 
                 case VK_RIGHT:
-                case VK_SPACE:
                 case VK_NEXT:
                     StepImage(1, false);
+                    return 0;
+
+                case VK_SPACE:
+                    ToggleSlideshow();   // 和原版一致：空格 = 进入 / 退出幻灯片
                     return 0;
 
                 case VK_HOME:
