@@ -3,6 +3,8 @@
 #include "image.h"
 #include "cursors.h"
 #include "mip.h"
+#include "pixels.h"
+#include "clipboard.h"
 #include "render.h"
 #include "theme.h"
 #include "selftest.h"
@@ -55,6 +57,10 @@ enum : UINT {
     kCmdRotateCW,
     kCmdRotateCCW,
     kCmdChooseProgram,   // 右键「选择其它程序…」：和菜单栏的「打开方式…」同一个系统对话框
+    // 保存 / 粘贴（追加在末尾，前面这些编号是测试工具用惯的，不要动）
+    kCmdSave,
+    kCmdSaveAs,
+    kCmdPaste,
 };
 
 struct App {
@@ -164,6 +170,16 @@ void LogTest(const std::wstring& text) { AppendLog(L"photolite-test.log", text);
 
 bool HasImage() { return static_cast<bool>(g.full); }
 
+// 用户转出来、但还没写进文件的那部分角度（0/90/180/270）。
+// 图片在解码时已经按 EXIF 摆正过一次，所以"要保存的角度"= 当前角度 - 文件自带的角度。
+int ExtraRotation() {
+    if (!HasImage()) return 0;
+    int extra = (g.rotation - g.doc.initialRotation) % 360;
+    return (extra + 360) % 360;
+}
+
+bool HasUnsavedRotation() { return HasImage() && ExtraRotation() != 0; }
+
 float EffectiveW() {
     return (g.rotation % 180) ? static_cast<float>(g.doc.height) : static_cast<float>(g.doc.width);
 }
@@ -245,8 +261,10 @@ void RefreshUiModel() {
 
 void UpdateTitle() {
     std::wstring title = PL_APP_NAME;
-    if (HasImage() && !g.doc.path.empty()) {
-        title = FileNameOf(g.doc.path);
+    if (HasImage()) {
+        title.clear();
+        if (HasUnsavedRotation()) title = L"* ";   // 这个朝向还没写进文件
+        title += g.doc.path.empty() ? L"剪贴板图片" : FileNameOf(g.doc.path);
         title += L"  (";
         title += std::to_wstring(static_cast<int>(std::lround(g.view.scale * 100.0f)));
         title += L"%)";
@@ -376,6 +394,7 @@ void SetZoomAbsolute(float scale) {
 // 之后缩放只是"换用哪一级"，不需要再计算、更不需要等待。
 void SchedulePyramid() {
     if (!HasImage()) return;
+    if (g.doc.path.empty()) return;   // 从剪贴板粘贴来的图没有文件可读，只用全分辨率那一级
     g.pyramidLevels = 0;
     g.pyramid.Plan(g.doc.path, g.doc.width, g.doc.height, MipChain::kMaxPlanLevel);
 }
@@ -571,6 +590,7 @@ bool RecycleFile(const std::wstring& path) {
 }
 
 void DeleteCurrent() {
+    if (g.doc.path.empty()) return;   // 剪贴板来的图没有文件可删
     if (g.index < 0 || g.index >= static_cast<int>(g.files.size())) return;
 
     const std::wstring path = g.files[g.index];
@@ -866,6 +886,7 @@ bool PromptRename(HWND owner, const std::wstring& current, std::wstring& out) {
 }
 
 void RenameCurrent() {
+    if (g.doc.path.empty()) return;   // 剪贴板来的图没有文件名可改
     if (g.index < 0) return;
     const std::wstring oldPath = g.files[g.index];
     const std::wstring oldName = FileNameOf(oldPath);
@@ -1024,16 +1045,29 @@ bool CopyImageToClipboard() {
         return false;
     }
 
-    const UINT w = g.doc.width;
-    const UINT h = g.doc.height;
-    const UINT stride = w * 4;
-    const UINT imageBytes = stride * h;
+    UINT w = g.doc.width;
+    UINT h = g.doc.height;
+    const UINT srcStride = w * 4;
+    const UINT imageBytes = srcStride * h;
 
     std::vector<BYTE> pixels(imageBytes);
-    if (FAILED(straight->CopyPixels(nullptr, stride, imageBytes, pixels.data()))) return false;
+    if (FAILED(straight->CopyPixels(nullptr, srcStride, imageBytes, pixels.data()))) return false;
 
+    // 复制的应该是"看到的朝向"，而不是文件里躺着的那一版
+    if (g.rotation != 0) {
+        std::vector<BYTE> rotated;
+        UINT rw = 0;
+        UINT rh = 0;
+        if (!RotatePixels(pixels, w, h, g.rotation, rotated, rw, rh)) return false;
+        pixels.swap(rotated);
+        w = rw;
+        h = rh;
+    }
+
+    const UINT stride = w * 4;
+    const UINT outBytes = stride * h;
     const UINT headerBytes = sizeof(BITMAPINFOHEADER);
-    HGLOBAL mem = GlobalAlloc(GMEM_MOVEABLE, headerBytes + imageBytes);
+    HGLOBAL mem = GlobalAlloc(GMEM_MOVEABLE, headerBytes + outBytes);
     if (!mem) return false;
 
     BITMAPINFOHEADER* bih = static_cast<BITMAPINFOHEADER*>(GlobalLock(mem));
@@ -1048,7 +1082,7 @@ bool CopyImageToClipboard() {
     bih->biPlanes = 1;
     bih->biBitCount = 32;
     bih->biCompression = BI_RGB;
-    bih->biSizeImage = imageBytes;
+    bih->biSizeImage = outBytes;
 
     BYTE* dst = reinterpret_cast<BYTE*>(bih) + headerBytes;
     for (UINT row = 0; row < h; ++row) {
@@ -1117,7 +1151,9 @@ void ShowHelpDialog() {
                 L"R / Shift+R：顺时针 / 逆时针旋转\n"
                 L"← →：上一张 / 下一张\n"
                 L"F11：全屏　F5：幻灯片　F2：重命名　Delete：删除\n"
-                L"Ctrl+O：打开文件　Ctrl+C：复制图片\n\n"
+                L"Ctrl+O：打开文件　Ctrl+C：复制图片　Ctrl+V：粘贴剪贴板里的图片\n"
+                L"Ctrl+S：保存（把转过的朝向写进文件，尽量不重新编码）\n"
+                L"Ctrl+Shift+S：另存为\n\n"
                 L"把图片或文件夹直接拖进窗口也可以打开。",
                 L"轻影 帮助", MB_ICONINFORMATION | MB_OK);
 }
@@ -1130,9 +1166,8 @@ void ApplyAaMode(AaMode mode, bool save) {
     Repaint();
 }
 
-// 旋转只改"显示的朝向"，不写回文件。
-// 原版照片查看器的旋转是直接改文件的（JPEG 会被重写），我们不这么做：看图软件改动原图
-// 是不可逆的副作用，用户想要"转了就存"时再单独做，并且必须带确认。
+// 旋转只改"显示的朝向"，不写回文件。要写回去用「保存」—— 这样反复转到满意为止，
+// 文件只被写一次，不会出现原版照片查看器那种"转一次损一次"的问题。
 void RotateBy(int degrees) {
     if (!HasImage()) return;
     g.rotation = (g.rotation + degrees) % 360;
@@ -1142,6 +1177,226 @@ void RotateBy(int degrees) {
         ClampView();
         MarkViewChanged();
     }
+    UpdateTitle();   // 标题上的 * 表示"这个朝向还没写进文件"
+    Repaint();
+}
+
+// ---------- 保存 / 另存为 / 粘贴 ----------
+
+// 放掉我们自己对文件的占用：解码器（g.full）、后台金字塔的解码器、渲染层里的位图。
+// 写文件、替换文件之前必须调用，否则会被自己的句柄挡住。
+void ReleaseFileHandles() {
+    g.full.Reset();
+    g.pyramid.CancelAndWait();
+    g.pyramidLevels = 0;
+    g.renderer.ClearLevels();
+    g.renderer.SetBaseSource(nullptr);
+}
+
+// 重新按文件解码（保存之后调用：显示不变，但 g.rotation 归零、标题的 * 消失）
+void ReloadCurrent() {
+    if (g.index >= 0 && g.index < static_cast<int>(g.files.size())) {
+        LoadCurrent(g.index, true, true);
+    } else {
+        UpdateTitle();
+        Repaint();
+    }
+}
+
+// 只能重编码时的保存：先把像素读进内存（之后要放掉文件句柄才能写），旋转，编码写回。
+bool ReencodeSave(const std::wstring& path) {
+    std::vector<BYTE> pixels;
+    if (!ReadAllPixels(g.wic.Get(), g.full.Get(), g.doc.width, g.doc.height, pixels)) {
+        MessageBoxW(g.hwnd, L"读不出这张图的像素，没法保存。", PL_APP_NAME, MB_ICONWARNING | MB_OK);
+        return false;
+    }
+
+    std::vector<BYTE> rotated;
+    UINT rw = 0;
+    UINT rh = 0;
+    if (!RotatePixels(pixels, g.doc.width, g.doc.height, g.rotation, rotated, rw, rh)) {
+        MessageBoxW(g.hwnd, L"旋转这一步算不出来（角度不是 90 的整数倍？）。", PL_APP_NAME,
+                    MB_ICONWARNING | MB_OK);
+        return false;
+    }
+
+    ReleaseFileHandles();
+    std::wstring err;
+    const bool ok = EncodePixelsToFile(g.wic.Get(), path, rotated, rw, rh, err);
+    ReloadCurrent();   // 不管成功没成功，都要把画面恢复出来
+    if (!ok) {
+        MessageBoxW(g.hwnd, (L"保存失败：\n" + err).c_str(), PL_APP_NAME, MB_ICONWARNING | MB_OK);
+    }
+    return ok;
+}
+
+// 保存：把当前朝向写进原文件。
+// 优先"零重编码"—— JPEG/TIFF 只改 EXIF 方向标签，像素一个字节都不动；
+// 做不到时才真的把像素转过来重新编码一次。
+void SaveImageAs();   // 定义在下面（没有原文件的图，保存就等于另存为）
+
+void SaveImage() {
+    if (!HasImage()) return;
+
+    if (g.doc.path.empty()) {   // 剪贴板来的图没有原文件 → 等于另存为
+        SaveImageAs();
+        return;
+    }
+    if (!HasUnsavedRotation()) return;   // 已经是文件里的朝向，没什么可存
+
+    const std::wstring path = g.doc.path;
+    const int extra = ExtraRotation();
+
+    // ---- 无损路径 ----
+    // tag=0 表示"文件里没有方向标签"，等价于正立（1）—— 这时是"插入一个最小 EXIF 段"。
+    // 只有在能带 EXIF 的格式上才试，免得对 PNG 白做一次写入尝试。
+    const int tagNow = ReadExifOrientation(path);
+    const int shownNow = (tagNow == 0) ? 0 : RotationOfExifOrientation(tagNow);
+    if (CanHoldExif(path) && shownNow >= 0) {
+        const int wantTag = ExifOrientationOfRotation((shownNow + extra) % 360);
+        if (wantTag > 0) {
+            const bool hadPixels = HasImage();
+            ReleaseFileHandles();
+            std::wstring err;
+            const ExifWriteResult result = WriteExifOrientation(path, wantTag, err);
+            if (result == ExifWriteResult::Patched || result == ExifWriteResult::Inserted) {
+                ReloadCurrent();   // 按新标签重新解码：看到的画面不变，* 消失
+                return;
+            }
+            if (hadPixels) ReloadCurrent();
+            if (result == ExifWriteResult::Failed) {
+                MessageBoxW(g.hwnd, (L"保存失败：\n" + err).c_str(), PL_APP_NAME,
+                            MB_ICONWARNING | MB_OK);
+                return;
+            }
+            // Unsupported：交给下面的重编码路径
+        }
+    }
+
+    // ---- 重编码路径（只有 PNG/BMP/JPEG/TIFF 能原地重写）----
+    if (!CanEncodeExtension(path)) {
+        MessageBoxW(g.hwnd,
+                    L"这个格式没法就地保存成转正的样子。\n\n"
+                    L"用「另存为」存成 PNG 或 JPEG 即可（PNG 完全无损，JPEG 会重新编码一次）。",
+                    PL_APP_NAME, MB_ICONINFORMATION | MB_OK);
+        return;
+    }
+    ReencodeSave(path);
+}
+
+// 另存为：把"当前看到的样子"写成一个新文件（像素真的转过来，任何看图工具都认）。
+void SaveImageAs() {
+    if (!HasImage()) return;
+
+    const bool pasted = g.doc.path.empty();
+    std::wstring suggested = pasted ? std::wstring(L"剪贴板图片.png") : FileNameOf(g.doc.path);
+
+    wchar_t fileBuf[MAX_PATH * 2] = {};
+    wcsncpy(fileBuf, suggested.c_str(), MAX_PATH * 2 - 1);
+
+    const wchar_t* filters =
+        L"PNG 图片 (*.png)\0*.png\0"
+        L"JPEG 图片 (*.jpg)\0*.jpg;*.jpeg\0"
+        L"BMP 图片 (*.bmp)\0*.bmp\0"
+        L"TIFF 图片 (*.tif)\0*.tif;*.tiff\0";
+
+    // 按当前格式选默认过滤器；不认识的格式就默认 PNG（无损）
+    const int dot = static_cast<int>(suggested.find_last_of(L'.'));
+    std::wstring ext = dot >= 0 ? suggested.substr(dot) : std::wstring();
+    for (wchar_t& c : ext) c = static_cast<wchar_t>(towlower(c));
+    DWORD filterIndex = 1;
+    if (ext == L".jpg" || ext == L".jpeg" || ext == L".jpe" || ext == L".jfif") {
+        filterIndex = 2;
+        if (dot < 0) ext = L".jpg";
+    } else if (ext == L".bmp" || ext == L".dib") {
+        filterIndex = 3;
+        if (dot < 0) ext = L".bmp";
+    } else if (ext == L".tif" || ext == L".tiff") {
+        filterIndex = 4;
+        if (dot < 0) ext = L".tif";
+    } else {
+        filterIndex = 1;
+        if (dot < 0) {
+            ext = L".png";
+            wcsncat(fileBuf, L".png", MAX_PATH * 2 - wcslen(fileBuf) - 1);
+        }
+    }
+
+    OPENFILENAMEW ofn{};
+    ofn.lStructSize = sizeof(ofn);
+    ofn.hwndOwner = g.hwnd;
+    ofn.lpstrFilter = filters;
+    ofn.nFilterIndex = filterIndex;
+    ofn.lpstrFile = fileBuf;
+    ofn.nMaxFile = MAX_PATH * 2;
+    ofn.lpstrDefExt = ext.empty() ? L"png" : ext.c_str() + 1;
+    ofn.Flags = OFN_OVERWRITEPROMPT | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR;
+    if (!GetSaveFileNameW(&ofn)) return;
+
+    std::wstring out = fileBuf;
+    if (!CanEncodeExtension(out)) {   // 用户手输了不支持的扩展名
+        MessageBoxW(g.hwnd,
+                    L"只能存成 PNG / JPEG / BMP / TIFF。\n\n"
+                    L"PNG 是无损的，推荐用它。",
+                    PL_APP_NAME, MB_ICONINFORMATION | MB_OK);
+        return;
+    }
+
+    std::vector<BYTE> pixels;
+    if (!ReadAllPixels(g.wic.Get(), g.full.Get(), g.doc.width, g.doc.height, pixels)) {
+        MessageBoxW(g.hwnd, L"读不出这张图的像素，没法另存。", PL_APP_NAME, MB_ICONWARNING | MB_OK);
+        return;
+    }
+    std::vector<BYTE> rotated;
+    UINT rw = 0;
+    UINT rh = 0;
+    if (!RotatePixels(pixels, g.doc.width, g.doc.height, g.rotation, rotated, rw, rh)) {
+        MessageBoxW(g.hwnd, L"旋转这一步算不出来。", PL_APP_NAME, MB_ICONWARNING | MB_OK);
+        return;
+    }
+
+    std::wstring err;
+    if (!EncodePixelsToFile(g.wic.Get(), out, rotated, rw, rh, err)) {
+        MessageBoxW(g.hwnd, (L"另存为失败：\n" + err).c_str(), PL_APP_NAME, MB_ICONWARNING | MB_OK);
+        return;
+    }
+
+    // 粘贴来的图：存好之后就直接把它当成正常文件打开（标题、保存、翻页都恢复正常）
+    if (pasted) OpenPath(out);
+}
+
+// 粘贴：剪贴板里是图片就当场显示；是"复制的图片文件"就直接打开那个文件。
+void PasteFromClipboard() {
+    const std::wstring copiedFile = ClipboardImageFilePath();
+    if (!copiedFile.empty()) {
+        OpenPath(copiedFile);
+        return;
+    }
+
+    if (!ClipboardHasImage()) {
+        MessageBoxW(g.hwnd, L"剪贴板里没有图片。", PL_APP_NAME, MB_ICONINFORMATION | MB_OK);
+        return;
+    }
+
+    ImageDoc doc;
+    ComPtr<IWICFormatConverter> pixels;
+    std::wstring err;
+    if (!LoadClipboardImage(g.wic.Get(), doc, pixels, err)) {
+        MessageBoxW(g.hwnd, (L"粘贴失败：\n" + err).c_str(), PL_APP_NAME, MB_ICONWARNING | MB_OK);
+        return;
+    }
+
+    // 剪贴板图片没有对应的文件：清空文件列表，标题显示"剪贴板图片"，保存走另存为
+    g.files.clear();
+    g.index = -1;
+    g.doc = doc;
+    g.full = std::move(pixels);
+    g.rotation = 0;
+    g.pyramid.Cancel();
+    g.pyramidLevels = 0;
+    SetFullSourceToRenderer();
+    LayoutFit();
+    UpdateTitle();
     Repaint();
 }
 
@@ -1189,9 +1444,22 @@ UINT ShowPopupMenu(int which) {    HMENU menu = CreatePopupMenu();
     if (!menu) return 0;
 
     if (which == 0) {
+        const bool has = HasImage();
         AppendMenuW(menu, MF_STRING, kCmdOpen, L"打开(O)...\tCtrl+O");
-        AppendMenuW(menu, MF_STRING | (HasImage() ? MF_ENABLED : MF_GRAYED), kCmdCopyImage,
+        AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+        // 保存：把旋转过的朝向写进文件（能只改 EXIF 标签就不重新编码）
+        AppendMenuW(menu, MF_STRING | (has ? MF_ENABLED : MF_GRAYED), kCmdSave,
+                    L"保存(S)\tCtrl+S");
+        AppendMenuW(menu, MF_STRING | (has ? MF_ENABLED : MF_GRAYED), kCmdSaveAs,
+                    L"另存为(A)...\tCtrl+Shift+S");
+        AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+        AppendMenuW(menu, MF_STRING | (has ? MF_ENABLED : MF_GRAYED), kCmdCopyImage,
                     L"复制图片(C)\tCtrl+C");
+        AppendMenuW(menu,
+                    MF_STRING | ((ClipboardHasImage() || !ClipboardImageFilePath().empty())
+                                     ? MF_ENABLED
+                                     : MF_GRAYED),
+                    kCmdPaste, L"粘贴(P)\tCtrl+V");
         AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
         AppendMenuW(menu, MF_STRING, kCmdExit, L"退出(X)");
     } else if (which == 1) {
@@ -1273,6 +1541,9 @@ void HandleMenuCommand(UINT cmd) {
         case kCmdOpenPaint: OpenCurrentWith(L"mspaint.exe"); break;
         case kCmdOpenWith:
         case kCmdChooseProgram: ShowSystemOpenWithDialog(); break;
+        case kCmdSave: SaveImage(); break;
+        case kCmdSaveAs: SaveImageAs(); break;
+        case kCmdPaste: PasteFromClipboard(); break;
         case kCmdAAAuto: ApplyAaMode(AaMode::Auto, true); break;
         case kCmdAASmooth: ApplyAaMode(AaMode::Smooth, true); break;
         case kCmdAAOff: ApplyAaMode(AaMode::Off, true); break;
@@ -1296,6 +1567,9 @@ void ShowContextMenu(int x, int y) {
 
     const bool has = HasImage();
     const UINT enable = has ? MF_ENABLED : MF_GRAYED;
+    // 这一组直接操作"文件"：从剪贴板粘贴来的图没有文件，就灰掉
+    const bool hasFile = has && !g.doc.path.empty();
+    const UINT fileEnable = hasFile ? MF_ENABLED : MF_GRAYED;
 
     // 打开方式 ▸（原版这里是系统枚举出来的"推荐程序"列表；两项都交给系统：
     // 「用画图编辑」由 ShellExecute 解析，另一项弹系统的「打开方式」对话框）
@@ -1306,17 +1580,22 @@ void ShowContextMenu(int x, int y) {
         AppendMenuW(menu, MF_POPUP | enable, reinterpret_cast<UINT_PTR>(openWith), L"打开方式(H)");
     }
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
-    AppendMenuW(menu, MF_STRING | enable, kCmdWallpaper, L"设置为桌面背景(K)");
-    AppendMenuW(menu, MF_STRING | enable, kCmdShowInFolder, L"打开文件位置(I)");
+    AppendMenuW(menu, MF_STRING | fileEnable, kCmdWallpaper, L"设置为桌面背景(K)");
+    AppendMenuW(menu, MF_STRING | fileEnable, kCmdShowInFolder, L"打开文件位置(I)");
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(menu, MF_STRING | enable, kCmdRotateCW, L"向右旋转(T)");
     AppendMenuW(menu, MF_STRING | enable, kCmdRotateCCW, L"向左旋转(L)");
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(menu, MF_STRING | enable, kCmdCopyImage, L"复制(C)");
+    AppendMenuW(menu,
+                MF_STRING | ((ClipboardHasImage() || !ClipboardImageFilePath().empty())
+                                 ? MF_ENABLED
+                                 : MF_GRAYED),
+                kCmdPaste, L"粘贴(P)");
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
-    AppendMenuW(menu, MF_STRING | enable, kCmdDeleteImage, L"删除(D)");
+    AppendMenuW(menu, MF_STRING | fileEnable, kCmdDeleteImage, L"删除(D)");
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
-    AppendMenuW(menu, MF_STRING | enable, kCmdProperties, L"属性(R)");
+    AppendMenuW(menu, MF_STRING | fileEnable, kCmdProperties, L"属性(R)");
 
     POINT pt{x, y};
     ClientToScreen(g.hwnd, &pt);
@@ -1544,7 +1823,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         // 屏幕阅读器、AutoHotkey 一类的自动化工具、以及我们的测试都是靠 WM_COMMAND 发命令的。
         case WM_COMMAND: {
             const UINT cmd = LOWORD(wp);
-            if (cmd >= kCmdOpen && cmd <= kCmdChooseProgram) {
+            if (cmd >= kCmdOpen && cmd <= kCmdPaste) {
                 HandleMenuCommand(cmd);
                 return 0;
             }
@@ -1946,6 +2225,20 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
 
                 case VK_F11:
                     ToggleFullscreen();
+                    return 0;
+
+                case 'S':
+                    if (ctrl) {
+                        if (shift) {
+                            SaveImageAs();
+                        } else {
+                            SaveImage();
+                        }
+                    }
+                    return 0;
+
+                case 'V':
+                    if (ctrl) PasteFromClipboard();
                     return 0;
 
                 case 'O':

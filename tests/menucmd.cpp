@@ -80,7 +80,20 @@ int wmain(int argc, wchar_t** argv) {
         wprintf(L"usage: menucmd <PhotoLite.exe> <image> <commandId> [waitMs]\n");
         return 2;
     }
-    const UINT command = static_cast<UINT>(_wtoi(argv[3]));
+    // 命令号可以用逗号分隔写多条：40016,40018 = 先转再存
+    std::vector<UINT> commands;
+    {
+        std::wstring spec = argv[3];
+        size_t start = 0;
+        while (start <= spec.size()) {
+            const size_t comma = spec.find(L',', start);
+            const std::wstring piece =
+                spec.substr(start, comma == std::wstring::npos ? std::wstring::npos : comma - start);
+            if (!piece.empty()) commands.push_back(static_cast<UINT>(_wtoi(piece.c_str())));
+            if (comma == std::wstring::npos) break;
+            start = comma + 1;
+        }
+    }
     const int waitMs = (argc >= 5) ? _wtoi(argv[4]) : 1500;
 
     std::wstring cmdline = L"\"" + std::wstring(argv[1]) + L"\" \"" + std::wstring(argv[2]) + L"\"";
@@ -123,7 +136,10 @@ int wmain(int argc, wchar_t** argv) {
     Sleep(600);
 
     const ULONGLONG t0 = GetTickCount64();
-    PostMessageW(main, WM_COMMAND, MAKEWPARAM(command, 0), 0);
+    for (size_t i = 0; i < commands.size(); ++i) {
+        if (i > 0) Sleep(250);   // 给上一条命令留出完成的时间（保存/另存为都不是瞬间的）
+        PostMessageW(main, WM_COMMAND, MAKEWPARAM(commands[i], 0), 0);
+    }
 
     std::vector<Found> dialogs;
     for (int waited = 0; waited < waitMs; waited += 100) {
@@ -133,12 +149,19 @@ int wmain(int argc, wchar_t** argv) {
     }
     const ULONGLONG elapsed = GetTickCount64() - t0;
 
-    wprintf(L"command %u -> %zu dialog(s) after %llu ms\n", command, dialogs.size(), elapsed);
+    for (UINT command : commands) wprintf(L"command %u ", command);
+    wprintf(L"-> %zu dialog(s) after %llu ms\n", dialogs.size(), elapsed);
     for (const Found& d : dialogs) {
         wprintf(L"  title: %ls\n  text : %ls\n", d.title.c_str(), d.text.c_str());
         PostMessageW(d.hwnd, WM_CLOSE, 0, 0);
     }
 
+    const std::wstring finalTitle = WindowText(main);
+    wprintf(L"final title: %ls\n", finalTitle.c_str());
+    // 控制台的代码页会把中文变成"?"，所以再把标题按 UTF-16 码位打一遍，测试才能断言
+    wprintf(L"title-cp:");
+    for (const wchar_t* c = finalTitle.c_str(); *c; ++c) wprintf(L" %04X", static_cast<unsigned>(*c));
+    wprintf(L"\n");
     Sleep(400);
     TerminateProcess(pi.hProcess, 0);
     CloseHandle(pi.hProcess);
