@@ -430,20 +430,15 @@ bin\PhotoLite.exe --test-dpi 144 tests\images\big.jpg
 的令牌是 `Medium (0x3000)`，而双击得到的进程 IL = min(令牌 IL, 文件标签) = Medium。
 所谓"提权"不是这里的问题，Low 标签才是。
 
-### 自建候选菜单（现在是右键「选择其它程序…」）
+### 自建候选菜单：已删除（2026-11-26）
 
-不碰 shell 的 UI，直接从注册表枚举"能打开这个扩展名的程序"（这条路径任何环境都能用，保留为保底入口）：
+这里曾经有一整套「读注册表枚举能打开这个扩展名的程序、自己弹一个菜单」的实现
+（`CollectOpenWithCandidates` / `ShowOwnOpenWithMenu` / `LaunchCommandWithFile`，约 190 行），
+它是为"系统选择器弹不出来"写的绕路方案。
 
-1. `HKCR\.ext` 默认值 → ProgID；
-2. `HKCR\.ext\OpenWithProgids` 的每个值名 → 更多 ProgID；
-3. 每个 ProgID 取 `HKCR\<progid>`（显示名）与 `HKCR\<progid>\shell\open\command`（命令行）；
-4. 去重、跳过轻影自己；菜单标签 = `显示名　—　exe文件名`（注册表里的名字常是"可移植网络图形
-   (PNG) 文件"这种类型名，看不出是哪个程序）；
-5. 末尾固定两项：**「用系统的「打开方式」对话框…」** 与 **「在资源管理器中显示…」**（`ShowInFolder()`）；
-6. 选中后把命令里的 `%1`/`%L` 替换成加引号路径（没有占位符就追加），`CreateProcessW` 拉起。
-
-实测（本机）：候选项 + 分隔线 + 两个兜底项，点击可正常拉起对应程序。
-`--dump-openwith <图片> <输出.txt>` 可以不开 UI 直接看枚举结果（回归用）。
+根因查明（Low 完整性标签）之后它就没有存在理由了：右键「选择其它程序…」和菜单栏的
+「打开方式…」现在都直接调 `SHOpenWithDialog` —— 和原版照片查看器同一个入口。
+`--dump-openwith` 自测开关随之删除。exe 因此从 377,856 B 降到 365,568 B。
 
 **顺带修的结构问题**：自绘菜单走 `TrackPopupMenuEx(TPM_RETURNCMD)` 直接拿命令号，
 主窗口从来没有 `WM_COMMAND` 分支。现在补上了（`WndProc` 里把
@@ -492,62 +487,44 @@ bin\PhotoLite.exe --test-dpi 144 tests\images\big.jpg
 - 回归：`tools\test-contextmenu.ps1`（8 项断言：菜单能开、旋转真的是顺时针——用"暗半边从右侧
   跑到下方"判定、复制进了剪贴板、打开文件位置/属性都有对应窗口出现）。
 
-### 坑：从「桌面」目录运行的程序改不了壁纸（2026-11-24 实测，重要）
+### 坑：从「桌面」目录运行的程序改不了壁纸（2026-11-24 查，2026-11-26 定案）
 
-现象：右键「设置为桌面背景」弹「没能设置桌面背景（系统错误 5）」——`SPI_SETDESKWALLPAPER`
-返回 FALSE，`GetLastError()` = 5（ERROR_ACCESS_DENIED）。
+现象：右键「设置为桌面背景」弹「没能设置桌面背景（系统错误 5）」，`SPI_SETDESKWALLPAPER`
+返回 FALSE、`GetLastError()` = 5（ERROR_ACCESS_DENIED）。同一个 exe 只换运行位置就正常
+（`%TEMP%` / `C:\Users\Administrator` / `D:\` 都成功）。
 
-排查方法：**同一个 exe，只换运行位置**（这一步定死了"不是代码问题"）：
+当时的实测（`tests/scopeprobe.cpp`）已经指对了方向：
 
-| 运行位置 | `SPI_SETDESKWALLPAPER` | `IDesktopWallpaper` COM |
-|---|---|---|
-| `…\Desktop\DSH工作区\杂项任务\photo-lite\bin` | 失败，err=5 | `CoCreateInstance` 0x80070005 |
-| `…\Desktop\DSH工作区\杂项任务`（同盘同区） | 失败，err=5 | — |
-| `%TEMP%` | **成功** | **成功 0** |
-| `C:\Users\Administrator` | **成功** | — |
-| `D:\` | **成功** | — |
+| 运行位置 | 令牌完整性 | SPI 壁纸 | SPI 鼠标速度 | 写 Themes 目录 | 写 HKCU\Control Panel\Desktop |
+|---|---|---|---|---|---|
+| `%TEMP%` | **High 0x3000** | ok | ok | ok | ok |
+| 桌面工作区（含 `photo-lite\bin`） | **Low 0x1000** | err=5 | err=5 | err=5 | err=5 |
 
-**真正的机制（2026-11-24 复查，推翻了"火绒拦截"这个初判）**：出问题的是进程令牌的**完整性级别**。
+**定案**：这就是那条 Low 完整性标签（见上面「完整性级别」一节）—— 低完整性令牌下**所有**
+系统设置修改和 HKCU 写入都被拒，与安全软件无关。标签修好后，Medium 进程
+`SystemParametersInfoW(SPI_SETDESKWALLPAPER, …)` 返回 TRUE（`tests\shellperm.exe` 实测）。
 
-`tests/scopeprobe.cpp`（诊断小程序，编译：`g++ -std=c++17 -municode -O1 -o scope.exe
-tests/scopeprobe.cpp -mconsole -static -lshell32 -ladvapi32`）在同一个 exe 上打印令牌并试六件事：
-
-| 运行位置 | 令牌完整性 | SPI 壁纸 | SPI 鼠标速度 | 写 Themes 目录 | 写 HKCU\Control Panel\Desktop | 写 HKCU\Software |
-|---|---|---|---|---|---|---|
-| `%TEMP%` | **High 0x3000** | ok | ok | ok | ok | ok |
-| 桌面工作区（含 photo-lite\bin） | **Low 0x1000** | err=5 | err=5 | err=5 | err=5 | err=5 |
-
-也就是说：低完整性令牌下**所有**系统设置修改和 HKCU 写入都被拒（不只是壁纸），而 exe 放在
-非桌面位置就是正常的高完整性。**火绒的日志里没有任何一条与轻影/壁纸相关的记录**（它拦别的会记，
-例如日志里有它对 PowerShell 的 sysprot 拦截），它的信任区三张表（TrustRegion/WhiteListPath/
-WhiteListHash）也都是空的——所以这不是"黑名单"，也不该去改火绒的配置。
-
-初步判断这个"按位置降权"来自开发时所用 agent 运行环境对工作区内可执行文件的沙箱化。正常用户
-双击运行时应拿到普通令牌；但从桌面目录启动仍会踩到同样的降权，所以最稳的用法还是**把 exe 放到
-非桌面目录**（实测 `%TEMP%` / `C:\Users\Administrator` / `D:\` 都正常，壁纸真的换了）。
-
-复测方法：`Copy-Item` 一份 exe 到 `%TEMP%` 跑，再和桌面里的那份对比 `integrityRid`。
-若日后再遇到"点了没反应/系统拒绝"，先跑 `scope.exe` 看令牌，别猜安全软件。
-
-程序侧已做的处理：失败提示直接写出这条原因和解决办法（"把 PhotoLite.exe 复制到别的位置，或者
-在安全软件里给它放行"），而不是只说"系统拒绝了"。--verbose 时日志里另有一行 `SetAsWallpaper failed err=`。
-
-以后若要复测这条链路：先把 exe `Copy-Item` 到 `%TEMP%` 再跑（和"火绒拦删除/改名"是同一个套路）。
+所以代码侧**不再**提示"把 exe 复制到别的位置 / 去安全软件放行"这种绕路建议，
+失败时只报一句 `ReportShellFailure(L"设置为桌面背景", err)`。
+`--verbose` 下也没有专门的日志分支了（统一走 ReportShellFailure）。
 
 ### 桌面背景这一项的状态
 
-**功能正确、实测通过**（从非桌面目录运行）：右键 → 设置为桌面背景 → 系统壁纸真的换了、无错误框。
-只剩"桌面目录被环境封禁"这一外部限制，与代码无关。
+**功能正确，实测通过**：从 `photo-lite\bin` 原地运行也能改壁纸（Medium 令牌）。
 
-### 坑：提权运行时 shell 不认我们
+### 坑：shell 定位/属性（2026-11-26 定案）
 
-- `SHOpenFolderAndSelectItems` 在**管理员身份**下返回 `0x80070005`（E_ACCESSDENIED）：
-  shell 的 DDE/COM 通道不接受跨完整性级别的请求。实测同一调用在普通身份下正常。
-- 原写法 `ShellExecuteW(…, "explorer.exe", "/select,\"…\"")` 在提权下更糟：会新起一个
-  提权 explorer 实例，实测直接弹出「explorer.exe - 应用程序错误」，并且只开出当前目录。
-- 现在的实现：先 `SHOpenFolderAndSelectItems`；失败退一步 `ShellExecuteW(…, "explore", 文件夹)`；
-  再失败弹一句明确的说明（"以管理员身份运行时系统不允许程序驱动资源管理器"）。
-  非提权使用是正常定位并选中的，提权时也能看出原因而不是点了没反应。
+历史上「打开文件位置」在 `photo-lite\bin` 里运行会拿到 `E_ACCESSDENIED (0x80070005)`，
+当时的结论是"以管理员身份运行时 shell 不让程序驱动资源管理器"，于是写成三级退路
+（`SHOpenFolderAndSelectItems` → `ShellExecuteW(explore, 文件夹)` → 弹说明框）。
+
+**定案**：那也是 Low 完整性标签造成的。标签修好后，Medium 进程实测
+`SHParseDisplayName` = S_OK、`SHOpenFolderAndSelectItems` = **S_OK**（`tests\shellperm.exe`），
+资源管理器会正常定位并选中文件。三级退路已删除，现在是**单次直调**，
+失败才报 HRESULT。
+
+顺带：`explorer.exe /select,"…"` 那条写法确实不能用（会新起一个 explorer 实例并崩），
+这条经验仍然成立，只是不再需要它当退路。
 
 
 ## 手型光标（2026-11-25，第二版：改成像素图）

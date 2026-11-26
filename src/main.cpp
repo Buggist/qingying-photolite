@@ -54,7 +54,7 @@ enum : UINT {
     kCmdDeleteImage,
     kCmdRotateCW,
     kCmdRotateCCW,
-    kCmdChooseProgram,   // 右键「选择其它程序…」：轻影自己的候选菜单，不依赖 shell
+    kCmdChooseProgram,   // 右键「选择其它程序…」：和菜单栏的「打开方式…」同一个系统对话框
 };
 
 struct App {
@@ -128,7 +128,7 @@ bool gVerbose = false;
 
 ULONGLONG NowMs() { return GetTickCount64(); }
 
-// 诊断日志：只在测试模式下写，平时零开销。文件放在 exe 同目录（%TEMP% 会被安全软件挡）。
+// 诊断日志：只在测试模式下写，平时零开销。文件放在 exe 同目录，方便和构建产物一起看。
 void AppendLog(const wchar_t* fileName, const std::wstring& text) {
     wchar_t exePath[MAX_PATH] = {};
     GetModuleFileNameW(nullptr, exePath, MAX_PATH);
@@ -451,7 +451,10 @@ bool StepImage(int delta, bool wrap) {
 
 void OpenPath(const std::wstring& rawPath) {
     if (rawPath.empty()) return;
-    std::wstring path = rawPath;
+    // 统一成绝对路径：标题、重命名、删除、壁纸、「打开方式」都直接用它，不必各自再转一次。
+    wchar_t full[MAX_PATH * 4];
+    const DWORD fullLen = GetFullPathNameW(rawPath.c_str(), MAX_PATH * 4, full, nullptr);
+    std::wstring path = (fullLen > 0 && fullLen < MAX_PATH * 4) ? std::wstring(full, fullLen) : rawPath;
 
     if (IsDirectoryPath(path)) {
         std::vector<std::wstring> list = ListImagesInFolder(path);
@@ -535,8 +538,8 @@ void ToggleFullscreen() {
 
 // ---------- 删除 / 重命名 ----------
 
-// 提到回收站。注意：提权（管理员）进程无法用 SHFileOperation 回收站，
-// 会弹出“你需要权限才能更改此文件”。IFileOperation 在本进程内完成，提权下可用。
+// 送到回收站：IFileOperation + FOFX_RECYCLEONDELETE，这是回收站的现代接口
+// （本进程内完成；老式 SHFileOperation 会另起 shell 线程并弹"你需要权限"）。
 bool RecycleFile(const std::wstring& path) {
     static const GUID kClsidFileOperation = {
         0x3ad05575, 0x8857, 0x4850, {0x92, 0x77, 0x11, 0xb8, 0x5b, 0xdb, 0x8e, 0x09}};
@@ -584,7 +587,7 @@ void DeleteCurrent() {
         const int answer = MessageBoxW(
             g.hwnd,
             L"无法把这个文件移到回收站。\n\n"
-            L"常见原因：程序以管理员身份运行、或该位置不允许回收站。\n\n"
+            L"常见原因：文件在网络位置或可移动磁盘上、或回收站被关闭。\n\n"
             L"要永久删除它吗？（不可恢复）",
             PL_APP_NAME, MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2);
         if (answer != IDYES) {
@@ -883,7 +886,7 @@ void RenameCurrent() {
 
     if (!MoveFileW(oldPath.c_str(), newPath.c_str())) {
         const DWORD e = GetLastError();
-        // 失败原因写进日志：err=5(拒绝访问) 多为安全软件拦截，err=32 才是真的文件被占用
+        // 失败原因写进日志：err=32 是文件被占用，err=5 是权限/被安全软件拦住
         LogTest(L"rename: MoveFileW failed err=" + std::to_wstring(e) + L" from=[" + oldPath + L"] to=[" +
                 newPath + L"]");
         LoadCurrent(g.index, false, true);  // 恢复显示
@@ -1080,218 +1083,29 @@ void ReportShellFailure(const wchar_t* what, unsigned long code) {
     MessageBoxW(g.hwnd, text.c_str(), PL_APP_NAME, MB_ICONWARNING | MB_OK);
 }
 
-// ---------------------------------------------------------------------------
-// 「打开方式」的自建候选列表：原生选择器失败时的备用入口
-// ---------------------------------------------------------------------------
-
-struct OpenWithCandidate {
-    std::wstring name;
-    std::wstring command;
-};
-
-std::wstring RegDefaultString(HKEY root, const std::wstring& subkey) {
-    HKEY key = nullptr;
-    if (RegOpenKeyExW(root, subkey.c_str(), 0, KEY_QUERY_VALUE, &key) != ERROR_SUCCESS) return {};
-    wchar_t buf[1024]{};
-    DWORD bytes = sizeof(buf) - sizeof(wchar_t);
-    DWORD type = 0;
-    std::wstring out;
-    if (RegQueryValueExW(key, nullptr, nullptr, &type, reinterpret_cast<LPBYTE>(buf), &bytes) ==
-            ERROR_SUCCESS &&
-        type == REG_SZ) {
-        buf[bytes / sizeof(wchar_t)] = L'\0';
-        out = buf;
-    }
-    RegCloseKey(key);
-    return out;
-}
-
-// HKCR\.ext\OpenWithProgids 的值名就是一堆 ProgID（数据是空的）
-void EnumerateOpenWithProgids(const std::wstring& ext, std::vector<std::wstring>& out) {
-    HKEY key = nullptr;
-    if (RegOpenKeyExW(HKEY_CLASSES_ROOT, (ext + L"\\OpenWithProgids").c_str(), 0, KEY_QUERY_VALUE,
-                      &key) != ERROR_SUCCESS) {
-        return;
-    }
-    for (DWORD i = 0;; ++i) {
-        wchar_t name[256]{};
-        DWORD cch = 256;
-        DWORD type = 0;
-        BYTE data[16]{};
-        DWORD cbData = sizeof(data);
-        const LONG rc = RegEnumValueW(key, i, name, &cch, nullptr, &type, data, &cbData);
-        if (rc == ERROR_NO_MORE_ITEMS) break;
-        if (rc != ERROR_SUCCESS) continue;
-        if (name[0]) out.push_back(name);
-    }
-    RegCloseKey(key);
-}
-
-// 从命令行里抠出 exe 的文件名（"C:\a\b.exe" "%1" 或 C:\a\b.exe %1），用来给菜单做说明后缀
-std::wstring ExeBaseName(const std::wstring& cmd) {
-    std::wstring path;
-    if (!cmd.empty() && cmd[0] == L'"') {
-        const size_t end = cmd.find(L'"', 1);
-        path = cmd.substr(1, end == std::wstring::npos ? std::wstring::npos : end - 1);
-    } else {
-        const size_t space = cmd.find(L' ');
-        path = cmd.substr(0, space == std::wstring::npos ? cmd.size() : space);
-    }
-    const size_t slash = path.find_last_of(L"\\/");
-    if (slash != std::wstring::npos) path = path.substr(slash + 1);
-    return path;
-}
-
-std::vector<OpenWithCandidate> CollectOpenWithCandidates(const std::wstring& path) {
-    std::vector<std::wstring> progids;
-    const size_t separator = path.find_last_of(L"\\/");
-    const size_t dot = path.find_last_of(L'.');
-    const std::wstring ext = (dot != std::wstring::npos &&
-                              (separator == std::wstring::npos || dot > separator))
-                                 ? path.substr(dot)
-                                 : std::wstring();
-    if (!ext.empty()) {
-        const std::wstring def = RegDefaultString(HKEY_CLASSES_ROOT, ext);
-        if (!def.empty()) progids.push_back(def);
-        EnumerateOpenWithProgids(ext, progids);
-    }
-
-    std::vector<OpenWithCandidate> out;
-    std::vector<std::wstring> seen;
-    for (const std::wstring& progid : progids) {
-        std::wstring cmd = RegDefaultString(HKEY_CLASSES_ROOT, progid + L"\\shell\\open\\command");
-        if (cmd.empty()) continue;
-        std::wstring lower = cmd;
-        for (wchar_t& ch : lower) ch = static_cast<wchar_t>(towlower(ch));
-        if (lower.find(L"photolite.exe") != std::wstring::npos) continue;   // 别把自己列出来
-        if (std::find(seen.begin(), seen.end(), lower) != seen.end()) continue;
-        seen.push_back(lower);
-
-        std::wstring name = RegDefaultString(HKEY_CLASSES_ROOT, progid);
-        if (name.empty()) name = RegDefaultString(HKEY_CLASSES_ROOT, progid + L"\\shell\\open");
-        if (name.empty()) name = progid;
-        // 注册表里的名字常常是"类型名"（"可移植网络图形 (PNG) 文件"），看不出是哪个程序，
-        // 所以把 exe 文件名缀在后面 —— 用户要选的是"用哪个程序打开"。
-        const std::wstring exe = ExeBaseName(cmd);
-        if (!exe.empty() && name.find(exe) == std::wstring::npos) {
-            name += L"　—　" + exe;
-        }
-        out.push_back(OpenWithCandidate{name, cmd});
-    }
-    return out;
-}
-
-// 把命令里的 %1 / %L 替换成加引号的文件路径；没有占位符就追加
-bool LaunchCommandWithFile(std::wstring cmd, const std::wstring& path) {
-    const std::wstring quoted = L"\"" + path + L"\"";
-    size_t pos = cmd.find(L"%1");
-    if (pos == std::wstring::npos) pos = cmd.find(L"%L");
-    if (pos == std::wstring::npos) pos = cmd.find(L"%l");
-    if (pos != std::wstring::npos) {
-        const bool alreadyQuoted = pos > 0 && pos + 2 < cmd.size() && cmd[pos - 1] == L'"' &&
-                                   cmd[pos + 2] == L'"';
-        cmd.replace(pos, 2, alreadyQuoted ? path : quoted);
-    } else {
-        cmd += L' ';
-        cmd += quoted;
-    }
-    STARTUPINFOW si{};
-    si.cb = sizeof(si);
-    PROCESS_INFORMATION pi{};
-    std::vector<wchar_t> buf(cmd.begin(), cmd.end());
-    buf.push_back(L'\0');
-    if (!CreateProcessW(nullptr, buf.data(), nullptr, nullptr, FALSE, 0, nullptr, nullptr, &si, &pi)) {
-        return false;
-    }
-    CloseHandle(pi.hThread);
-    CloseHandle(pi.hProcess);
-    return true;
-}
-
-// 备用「打开方式」：自己弹一个候选程序菜单
-void ShowInFolder();          // 定义在后面（资源管理器定位，菜单里的兜底出口）
-
+// 「打开方式」：交给系统的选择器。SHOpenWithDialog 要绝对路径，OpenPath 已经保证这一点。
 void ShowSystemOpenWithDialog() {
     if (!HasImage()) return;
 
-    std::wstring path = g.doc.path;
-    const DWORD required = GetFullPathNameW(path.c_str(), 0, nullptr, nullptr);
-    if (required) {
-        std::vector<wchar_t> fullPath(required);
-        const DWORD written = GetFullPathNameW(path.c_str(), required, fullPath.data(), nullptr);
-        if (written > 0 && written < required) path.assign(fullPath.data(), written);
-    }
-
     OPENASINFO info{};
-    info.pcszFile = path.c_str();
+    info.pcszFile = g.doc.path.c_str();
     info.pcszClass = nullptr;
     info.oaifInFlags = OAIF_ALLOW_REGISTRATION | OAIF_EXEC;
 
-    const HCURSOR previous = SetCursor(LoadCursorW(nullptr, IDC_WAIT));
     const HRESULT hr = SHOpenWithDialog(g.hwnd, &info);
-    SetCursor(previous);
-
     if (FAILED(hr) && hr != HRESULT_FROM_WIN32(ERROR_CANCELLED)) {
         ReportShellFailure(L"打开系统“打开方式”对话框", static_cast<unsigned long>(hr));
     }
 }
 
-void ShowOwnOpenWithMenu() {
-    const std::vector<OpenWithCandidate> cands = CollectOpenWithCandidates(g.doc.path);
+// 用指定的程序打开当前图片（右键「用画图编辑」走这里）。
+void OpenCurrentWith(const wchar_t* app) {
+    if (!HasImage() || !app) return;
 
-    HMENU menu = CreatePopupMenu();
-    if (!menu) return;
-    for (size_t i = 0; i < cands.size(); ++i) {
-        AppendMenuW(menu, MF_STRING, 1 + static_cast<UINT>(i), cands[i].name.c_str());
-    }
-    // 注册表里一个都没有时的兜底出口：去资源管理器里右键，那条路的「打开方式」不受限制
-    if (!cands.empty()) AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
-    constexpr UINT kCmdSystemPicker = 1001;
-    AppendMenuW(menu, MF_STRING, kCmdSystemPicker, L"用系统的「打开方式」对话框…");
-    constexpr UINT kCmdReveal = 1000;
-    AppendMenuW(menu, MF_STRING, kCmdReveal, L"在资源管理器中显示…");
-
-    POINT pt{};
-    GetCursorPos(&pt);
-    SetForegroundWindow(g.hwnd);
-    const UINT picked = TrackPopupMenuEx(menu,
-                                         TPM_RETURNCMD | TPM_LEFTALIGN | TPM_TOPALIGN |
-                                             TPM_RIGHTBUTTON,
-                                         pt.x, pt.y, g.hwnd, nullptr);
-    DestroyMenu(menu);
-
-    if (picked == kCmdReveal) {
-        ShowInFolder();
-        return;
-    }
-    if (picked == kCmdSystemPicker) {
-        ShowSystemOpenWithDialog();
-        return;
-    }
-    if (picked >= 1 && picked <= cands.size()) {
-        if (!LaunchCommandWithFile(cands[picked - 1].command, g.doc.path)) {
-            ReportShellFailure(L"启动目标程序", GetLastError());
-        }
-    }
-}
-
-void OpenCurrentWith(const wchar_t* app, bool useOpenWithDialog) {
-    if (!HasImage()) return;
-
-    if (useOpenWithDialog) {
-        ShowSystemOpenWithDialog();
-        return;
-    }
-
-    if (app) {
-        std::wstring quoted = L"\"" + g.doc.path + L"\"";
-        HINSTANCE rc = ShellExecuteW(g.hwnd, L"open", app, quoted.c_str(), nullptr, SW_SHOWNORMAL);
-        if (reinterpret_cast<INT_PTR>(rc) > 32) return;
-        ReportShellFailure(L"启动目标程序", static_cast<unsigned long>(reinterpret_cast<INT_PTR>(rc)));
-        return;
-    }
-
-    ReportShellFailure(L"启动目标程序", 0);
+    const std::wstring quoted = L"\"" + g.doc.path + L"\"";
+    const HINSTANCE rc = ShellExecuteW(g.hwnd, L"open", app, quoted.c_str(), nullptr, SW_SHOWNORMAL);
+    if (reinterpret_cast<INT_PTR>(rc) > 32) return;
+    ReportShellFailure(L"启动目标程序", static_cast<unsigned long>(reinterpret_cast<INT_PTR>(rc)));
 }
 
 void ShowHelpDialog() {
@@ -1340,12 +1154,6 @@ void ConfirmAndDelete() {
 }
 
 // 设置为桌面背景：走和原版相同的系统 API，改的是壁纸设置，图片文件本身不动。
-//
-// 实测坑（2026-11-24，本机装有火绒）：如果程序本身放在「桌面」目录下运行，这一步会被
-// 直接拒绝成 ERROR_ACCESS_DENIED(5)；把同一个 exe 复制到 %TEMP% / C:\Users\Administrator /
-// D:\ 再跑就成功。同一个环境下 IDesktopWallpaper 的 COM 接口也会一起被拒（0x80070005），
-// 所以不是 API 选型问题，是这个"位置"被安全软件整体封了。失败提示里要把这条讲出来，
-// 否则用户只会看到"系统拒绝了"这种没法行动的话。
 void SetAsWallpaper() {
     if (!HasImage() || g.doc.path.empty()) return;
 
@@ -1354,49 +1162,20 @@ void SetAsWallpaper() {
                               SPIF_UPDATEINIFILE | SPIF_SENDWININICHANGE)) {
         return;
     }
-    const DWORD err = GetLastError();
-    if (gVerbose) {
-        LogTest(L"SetAsWallpaper failed err=" + std::to_wstring(err) + L" path=" + g.doc.path);
-    }
-    wchar_t msg[768];
-    swprintf(msg, 768,
-             L"没能设置桌面背景（系统错误 %lu）。\n\n"
-             L"如果轻影正放在「桌面」目录下运行，安全软件会拒绝这次修改——"
-             L"把 PhotoLite.exe 复制到别的位置（例如 D:\\轻影\\）再试，"
-             L"或者在安全软件里给它放行。",
-             static_cast<unsigned long>(err));
-    MessageBoxW(g.hwnd, msg, PL_APP_NAME, MB_ICONWARNING | MB_OK);
+    ReportShellFailure(L"设置为桌面背景", GetLastError());
 }
 
-// 打开文件位置：优先用 shell 自己的接口去"打开所在文件夹并选中该文件"。
-// 不用 explorer.exe 命令行：那样在提权运行时新起一个 explorer 实例，实测会崩在启动阶段。
-// 但 shell 的 DDE/COM 通道不接受跨完整性级别的请求，所以提权运行时这里会拿到
-// E_ACCESSDENIED —— 这时退一步只打开所在文件夹，再不行就明确告诉用户是"管理员身份"的限制。
+// 打开文件位置：让资源管理器定位到这张图并选中它。
 void ShowInFolder() {
     if (!HasImage() || g.doc.path.empty()) return;
 
     PIDLIST_ABSOLUTE pidl = nullptr;
-    if (SUCCEEDED(SHParseDisplayName(g.doc.path.c_str(), nullptr, &pidl, 0, nullptr)) && pidl) {
-        const HRESULT hr = SHOpenFolderAndSelectItems(pidl, 0, nullptr, 0);
+    HRESULT hr = SHParseDisplayName(g.doc.path.c_str(), nullptr, &pidl, 0, nullptr);
+    if (SUCCEEDED(hr) && pidl) {
+        hr = SHOpenFolderAndSelectItems(pidl, 0, nullptr, 0);
         CoTaskMemFree(pidl);
-        if (SUCCEEDED(hr)) return;
-        if (gVerbose) LogTest(L"ShowInFolder shell denied hr=0x" +
-                              std::to_wstring(static_cast<unsigned long>(hr)));
     }
-
-    const size_t slash = g.doc.path.find_last_of(L'\\');
-    if (slash != std::wstring::npos) {
-        const std::wstring folder = g.doc.path.substr(0, slash);
-        if (reinterpret_cast<INT_PTR>(
-                ShellExecuteW(g.hwnd, L"explore", folder.c_str(), nullptr, nullptr, SW_SHOWNORMAL)) > 32) {
-            return;
-        }
-    }
-    MessageBoxW(g.hwnd,
-                L"没能打开文件位置。\n\n"
-                L"以管理员身份运行时，系统不允许程序驱动资源管理器窗口；"
-                L"用普通身份打开轻影即可正常定位。",
-                PL_APP_NAME, MB_ICONINFORMATION | MB_OK);
+    if (FAILED(hr)) ReportShellFailure(L"打开文件位置", static_cast<unsigned long>(hr));
 }
 
 // 属性：调系统自己的文件属性对话框（和原版点"属性"弹出来的是同一个）
@@ -1491,10 +1270,9 @@ void HandleMenuCommand(UINT cmd) {
             }
             break;
         case kCmdExit: PostMessageW(g.hwnd, WM_CLOSE, 0, 0); break;
-        case kCmdOpenPaint: OpenCurrentWith(L"mspaint.exe", false); break;
-        case kCmdOpenWith: OpenCurrentWith(nullptr, true); break;
-        // 右键里的「选择其它程序…」提供注册表候选菜单，作为原生选择器的备用入口。
-        case kCmdChooseProgram: ShowOwnOpenWithMenu(); break;
+        case kCmdOpenPaint: OpenCurrentWith(L"mspaint.exe"); break;
+        case kCmdOpenWith:
+        case kCmdChooseProgram: ShowSystemOpenWithDialog(); break;
         case kCmdAAAuto: ApplyAaMode(AaMode::Auto, true); break;
         case kCmdAASmooth: ApplyAaMode(AaMode::Smooth, true); break;
         case kCmdAAOff: ApplyAaMode(AaMode::Off, true); break;
@@ -1519,8 +1297,8 @@ void ShowContextMenu(int x, int y) {
     const bool has = HasImage();
     const UINT enable = has ? MF_ENABLED : MF_GRAYED;
 
-    // 打开方式 ▸（原版这里是系统枚举出来的"推荐程序"列表；我们自己实现同样的入口：
-    // 固定给画图，再给系统的"打开方式"对话框）
+    // 打开方式 ▸（原版这里是系统枚举出来的"推荐程序"列表；两项都交给系统：
+    // 「用画图编辑」由 ShellExecute 解析，另一项弹系统的「打开方式」对话框）
     HMENU openWith = CreatePopupMenu();
     if (openWith) {
         AppendMenuW(openWith, MF_STRING | enable, kCmdOpenPaint, L"用画图编辑");
@@ -1753,7 +1531,8 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             g.hwnd = hwnd;
             g.pyramid.Init(hwnd);
             DragAcceptFiles(hwnd, TRUE);
-            // 提权进程也能接收拖放
+            // UIPI 默认会挡掉比本进程更低完整性级别的窗口发来的消息；
+            // 放行这三个，拖放才不会被"谁发的"卡住（例如以管理员身份运行时）。
             ChangeWindowMessageFilterEx(hwnd, WM_DROPFILES, MSGFLT_ALLOW, nullptr);
             ChangeWindowMessageFilterEx(hwnd, WM_COPYDATA, MSGFLT_ALLOW, nullptr);
             ChangeWindowMessageFilterEx(hwnd, 0x0049 /*WM_COPYGLOBALDATA*/, MSGFLT_ALLOW, nullptr);
@@ -2363,25 +2142,6 @@ int WINAPI WinMain(HINSTANCE inst, HINSTANCE, LPSTR, int) {
                      L"  列表前=" + std::to_wstring(before) + L"  列表后=" +
                      std::to_wstring(g.files.size()) + L"  当前=" + g.doc.path);
         Repaint();
-    }
-
-    // 「打开方式」候选列表自测：--dump-openwith <图片> <输出.txt>
-    // 只读注册表、不弹 UI，方便在没有桌面授权的情况下验证枚举结果。
-    if (argc >= 4 && _wcsicmp(argv[1], L"--dump-openwith") == 0) {
-        const std::wstring file = argv[2];
-        const std::vector<OpenWithCandidate> cands = CollectOpenWithCandidates(file);
-        FILE* f = nullptr;
-        if (_wfopen_s(&f, argv[3], L"w, ccs=UTF-8") == 0 && f) {
-            fwprintf(f, L"file=%ls\nIsUserAnAdmin=%d\ncandidates=%zu\n", file.c_str(),
-                     IsUserAnAdmin() ? 1 : 0, cands.size());
-            for (size_t i = 0; i < cands.size(); ++i) {
-                fwprintf(f, L"  [%zu] %ls  ->  %ls\n", i + 1, cands[i].name.c_str(),
-                         cands[i].command.c_str());
-            }
-            fclose(f);
-        }
-        DestroyWindow(hwnd);
-        return 0;
     }
 
     // DPI 切换自测：--test-dpi <目标DPI> <图片>
