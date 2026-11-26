@@ -1442,6 +1442,41 @@ void ShowFileProperties() {
         MessageBoxW(g.hwnd, L"没能打开文件属性。", PL_APP_NAME, MB_ICONWARNING | MB_OK);
     }
 }
+// ---------------------------------------------------------------------------
+// 菜单栏展开期间的"横向滑动换菜单"（和 Windows 原生程序一致）
+//
+// 自绘菜单栏没法靠系统实现这件事，所以自己来：菜单展开时鼠标滑到另一项就把当前菜单取消、
+// 立刻在同一位置展开新菜单。两条触发路径，都只做"记下目标 + 取消当前菜单"：
+//   - WH_MSGFILTER 钩子（code == MSGF_MENU）：事件驱动，跟手；
+//   - 定时器兜底：万一某条路径上钩子没被调用。
+// ---------------------------------------------------------------------------
+int g_menuOpenItem = -1;    // 当前展开的是菜单栏第几项（-1 = 没有）
+int g_menuSwitchTo = -1;    // 展开期间滑到了哪一项（-1 = 没滑走）
+HHOOK g_menuHook = nullptr;
+
+void ConsiderMenuSwitch() {
+    if (g_menuOpenItem < 0 || g_menuSwitchTo >= 0) return;
+    POINT pt{};
+    if (!GetCursorPos(&pt)) return;
+    POINT client = pt;
+    if (!ScreenToClient(g.hwnd, &client)) return;
+    const int hit = HitTestMenuBar(g.layout, client.x, client.y);
+    if (hit >= 0 && hit != g_menuOpenItem) {
+        g_menuSwitchTo = hit;
+        PostMessageW(g.hwnd, WM_CANCELMODE, 0, 0);   // 让 TrackPopupMenuEx 立刻收摊
+    }
+}
+
+LRESULT CALLBACK MenuMessageFilter(int code, WPARAM wp, LPARAM lp) {
+    if (code == MSGF_MENU) {
+        MSG* msg = reinterpret_cast<MSG*>(lp);
+        if (msg && (msg->message == WM_MOUSEMOVE || msg->message == WM_LBUTTONUP)) {
+            ConsiderMenuSwitch();
+        }
+    }
+    return CallNextHookEx(g_menuHook, code, wp, lp);
+}
+
 UINT ShowPopupMenu(int which) {    HMENU menu = CreatePopupMenu();
     if (!menu) return 0;
 
@@ -1523,11 +1558,27 @@ UINT ShowPopupMenu(int which) {    HMENU menu = CreatePopupMenu();
     ClientToScreen(g.hwnd, &pt);
 
     g.menuOpen = true;
+    g_menuOpenItem = which;
+    g_menuSwitchTo = -1;
+    g_menuHook = SetWindowsHookExW(WH_MSGFILTER, MenuMessageFilter, nullptr, GetCurrentThreadId());
     const UINT cmd = TrackPopupMenuEx(menu, TPM_RETURNCMD | TPM_LEFTALIGN | TPM_TOPALIGN | TPM_RIGHTBUTTON,
                                       pt.x, pt.y, g.hwnd, nullptr);
+    if (g_menuHook) {
+        UnhookWindowsHookEx(g_menuHook);
+        g_menuHook = nullptr;
+    }
+    g_menuOpenItem = -1;
     g.menuOpen = false;
     DestroyMenu(menu);
     Repaint();
+
+    // 展开期间鼠标滑到了别的菜单项：换那一项接着展开（和原生程序一样，不需要二次点击）
+    if (cmd == 0 && g_menuSwitchTo >= 0) {
+        const int next = g_menuSwitchTo;
+        g_menuSwitchTo = -1;
+        return ShowPopupMenu(next);
+    }
+    g_menuSwitchTo = -1;
     return cmd;
 }
 
@@ -1931,6 +1982,8 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         case WM_TIMER:
             if (wp == kTimerTick) {
                 const ULONGLONG now = NowMs();
+
+                if (g.menuOpen && g_menuOpenItem >= 0) ConsiderMenuSwitch();
 
                 if (g.slideshow && now - g.slideStart >= kSlideMs) {
                     g.slideStart = now;
