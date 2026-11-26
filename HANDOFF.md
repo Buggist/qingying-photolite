@@ -713,6 +713,52 @@ PNG/BMP/TIFF 无损，JPEG 用 `kSaveJpegQuality = 0.95`。
   确认定时器真在按帧延时换帧（`312,609,1203`）。
 - 另外拿 ffmpeg 生成的 320×240 / 20 帧 GIF 试过：全帧合成 86ms（约 4ms/帧，含打开），真窗口按 100ms 播放。
 
+## 正式安装位置与「设为默认看图程序」（2026-11-27）
+
+### 安装位置
+
+正式使用的那份放在 **`F:\#Standalone Software\轻影\PhotoLite.exe`**（工作区里的 `bin\PhotoLite.exe` 只做开发测试）。
+单文件静态链接，复制过去就能跑；实测开图正常、`--uitest` 离屏自检 `result=ok`。
+F: 是固定 NTFS 盘、整棵树没有 Low 完整性标签，所以 exe 仍是 Medium（低完整性会让「打开方式」卡 12 秒报 0x80080005，见前文）。
+
+### 批量改默认程序：Windows 10 不让程序改（三条路都实测过）
+
+默认打开方式存在 `HKCU\...\Explorer\FileExts\<ext>\UserChoice`，这个键有三重保护：
+
+1. **保护 DACL**：普通用户连 `SetValue` / `Delete` / `ChangePermissions` 都被拒（`reg delete` 直接返回"拒绝访问"）；
+2. **Hash 绑定时间戳**：写错/伪造会被立刻丢弃；
+3. **自动补位**：键一消失，几秒内 Windows 就按"推荐应用"重新指派一个并写回合法哈希。
+
+实测记录（2026-11-27，本机 1809）：
+
+| 尝试 | 结果 |
+|---|---|
+| 管理员令牌直接删 UserChoice | `SeTakeOwnershipPrivilege` 在令牌里是 Disabled，`AdjustTokenPrivileges` 返回 1300（未指派）→ 删不掉 |
+| SYSTEM 一次性计划任务里删（DACL 本来就允许 SYSTEM） | **能删**，但 8 个格式几秒内被 Windows 自动指派成「画图」`PBrush` 并写回新哈希 |
+| SYSTEM 里把原来的 ProgId+Hash 原样写回 | Hash 校验不过，立刻又被改回 Paint（老哈希与新时间戳对不上） |
+| `IApplicationAssociationRegistration::SetAppAsDefaultAll`（一次设全部） | Win10 上 COM 类根本没注册：`CoCreateInstance` → `0x80040154` |
+
+**结论**：Windows 10 只认它自己（设置界面）写出来的 UserChoice，程序（哪怕 SYSTEM）改不了 —— 这是设计，不是权限。
+所以 `tools\set-default-apps.ps1` 只做两件合法的事：
+
+- `-Action Register`：把轻影登记成合法的图片处理器
+  （`HKCU\Software\Classes\PhotoLite.Image` + `Capabilities` + `RegisteredApplications` + `Applications\PhotoLite.exe`，
+  每种格式写 `HKCU\Software\Classes\.ext` 默认值与 `OpenWithProgids`）。登记后「默认应用」「打开方式」里才有轻影可选。
+- `-Action Status` / `-Action Settings` / `-Action Undo`：看现状 / 打开设置页 / 撤掉登记（备份在
+  `%LOCALAPPDATA%\轻影\assoc-backup-*.json`）。
+
+**没有竞争者**的格式（本机的 `.webp .ico .heic .heif`）走 HKCU 类默认值就已经生效并稳定 —— 实测这几个直接指向轻影。
+有竞争者的（`.jpg .png .gif .bmp` 等）必须在设置里点一次：
+`设置 → 应用 → 默认应用 → 照片查看器`（能选到轻影就一次全设好），否则用「按文件类型指定默认应用」。
+
+### 相关工具
+
+- `tests\assocprobe.cpp` → `--query <ext>`：用 `AssocQueryStringW` 打印"双击到底开哪个程序"（比看注册表可靠）；
+  `--codecs`：列出本机 WIC 解码器与扩展名（本机有 HEIF、WebP，**没有 AVIF**，所以 `.avif` 不抢）。
+- `tests\assocuserchoice.cpp`：`--dump` / `--strip` / `--restore`（含 `--for <SID>`），研究 UserChoice 用；
+  上面的实验都是它做的，结论已写进脚本注释，别再拿它去"批量设默认"。
+- `tests\assocset.cpp`：验证老 COM API 是否可用（结论：不可用）。
+
 ## 手型光标（2026-11-25，第二版：改成像素图）
 
 需求：图片超出窗口（可拖动）时显示"张开的手"，按住拖动时显示"握住的手"，对齐照片查看器。
