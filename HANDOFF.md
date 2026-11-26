@@ -739,6 +739,12 @@ F: 是固定 NTFS 盘、整棵树没有 Low 完整性标签，所以 exe 仍是 
 | `IApplicationAssociationRegistration::SetAppAsDefaultAll`（一次设全部） | Win10 上 COM 类根本没注册：`CoCreateInstance` → `0x80040154` |
 
 **结论**：Windows 10 只认它自己（设置界面）写出来的 UserChoice，程序（哪怕 SYSTEM）改不了 —— 这是设计，不是权限。
+
+**最终怎么解决的（2026-11-27，用户实测）**：`设置 → 应用 → 默认应用 → 照片查看器 → 选「轻影」`，
+**一次就把 14 个图片格式全设好了**（Windows 自己写入合法的 UserChoice，`.jpg .jpeg .jpe .jfif .png .bmp .dib .gif
+.tif .tiff .ico .webp .heic .heif` 全部为 `PhotoLite.Image`，解析出的 exe 都是 F: 里那份）。
+所以在 Win10 上"批量设默认"是有出路的，但那是给用户点的，不是给程序调的 —— 这一行能出现「轻影」，
+靠的就是下面 `-Action Register` 做的登记（Capabilities + RegisteredApplications）。
 所以 `tools\set-default-apps.ps1` 只做两件合法的事：
 
 - `-Action Register`：把轻影登记成合法的图片处理器
@@ -750,6 +756,9 @@ F: 是固定 NTFS 盘、整棵树没有 Low 完整性标签，所以 exe 仍是 
 **没有竞争者**的格式（本机的 `.webp .ico .heic .heif`）走 HKCU 类默认值就已经生效并稳定 —— 实测这几个直接指向轻影。
 有竞争者的（`.jpg .png .gif .bmp` 等）必须在设置里点一次：
 `设置 → 应用 → 默认应用 → 照片查看器`（能选到轻影就一次全设好），否则用「按文件类型指定默认应用」。
+
+装好之后再跑一次 `tools\set-default-apps.ps1 -Action Status` 可以确认"双击到底开哪个程序"——
+它以 `AssocQueryString` 为准（和双击走同一条路），比在注册表里翻着猜靠谱。
 
 ### 相关工具
 
