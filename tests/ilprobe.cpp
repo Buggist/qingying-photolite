@@ -26,10 +26,11 @@ const wchar_t* LevelName(DWORD rid) {
     switch (rid) {
         case 0x0000: return L"Untrusted";
         case 0x1000: return L"Low";
-        case 0x2000: return L"MediumMinus";
-        case 0x3000: return L"Medium";
-        case 0x4000: return L"High";
-        case 0x5000: return L"System";
+        case 0x2000: return L"Medium";
+        case 0x2100: return L"MediumPlus";
+        case 0x3000: return L"High";
+        case 0x4000: return L"System";
+        case 0x5000: return L"Protected";
         default: return L"?";
     }
 }

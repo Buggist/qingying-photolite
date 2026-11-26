@@ -53,14 +53,29 @@ DPI：布局、字号、重命名对话框几何在 96/120/144/192 下都有**�
 症状（当时折磨了两天）：点「打开方式…」，UI 线程干等 12~16 秒，然后弹
 `错误代码：0x80080005`（`CO_E_SERVER_EXEC_FAILURE`）——shell 拒绝拉起中完整性的选择器宿主。
 
-机制（实测数字，不是猜的）：
+机制（实测数字，不是猜的；RID 对照：0x1000 Low / 0x2000 Medium / 0x3000 High / 0x4000 System）：
 
-| exe 标签 | 从同一个 Medium 父进程启动后，子进程实际 IL |
-|---|---|
-| `Mandatory Label\Low` | `0x1000 Low` |
-| `Mandatory Label\Medium` | `0x2000 MediumMinus`（父进程令牌本身就是 0x2000 受限令牌） |
+| exe 标签 | 父进程令牌 | 子进程实际 IL |
+|---|---|---|
+| `Mandatory Label\Low` | High (0x3000) | `0x1000 Low` ← 被压下去了 |
+| `Mandatory Label\Medium` | High (0x3000) | `0x2000 Medium` ← 正常 |
 
-即进程 IL = min(父令牌 IL, 文件标签)。**Low 标签会把本来是 Medium 的进程硬压到 Low。**
+即进程 IL = min(父令牌 IL, 文件标签)。**Low 标签会把本来是 High/Medium 的进程硬压到 Low。**
+（Windows 允许"降低"，不允许借文件标签"升高"。）
+
+**谁打的 Low 标签（2026-11-26 定案）**：DSH 自己的 Windows 沙箱（`@deepseek-ai/dsh-pwsh-sandbox`），
+不是火绒、不是 WorkBuddy、也不是"奇怪的权限继承"。证据是它自己的实现文档（在
+`C:\temp\Deeseek Agent\resources\app.asar` 里）逐条描述了我们看到的这份 ACL：
+- "the deterministic workspace SID" + 授权 `W,D,DC` → 就是那条 `S-1-4-135541059-736971055`；
+- "the grant denies `FILE_DELETE_CHILD` to the world SID" → 就是那条 `Everyone:(CI)(DENY)(S,DC)`；
+- "**A standing Low label outlives DSH** … the label is the price of the write boundary"；
+- "manual `icacls` cleanup cannot revoke them on this platform (`ERROR_NONE_MAPPED`, 1332)"
+  → 我实测 `icacls /remove:g` 正是返回 **1332**，一个字符都不差。
+
+**它什么时候会回来**：只在「本工作区以 `read-only` / `workspace-write` 模式启动会话」时，
+沙箱会把标签 + ACE 重新铺满整棵树（`danger-full-access` 不铺）。
+2026-11-26 已把 `杂项任务` 整棵树（18,244 个对象）改回 Medium 并删除沙箱 ACE；
+若将来又要用受限模式，跑 `..\_tools\fix-sandbox-acl.ps1` 复原即可。
 
 修复（目录和文件都要改，否则下次编译出的新 exe 又继承回 Low）：
 
