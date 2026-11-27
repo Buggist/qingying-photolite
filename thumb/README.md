@@ -59,6 +59,22 @@ powershell -NoProfile -ExecutionPolicy Bypass -File thumb\install-thumbnail.ps1 
   旧文件等资源管理器重启后才能删
 - 装完**不需要重启 explorer.exe**：新开或按 F5 刷新文件夹即可；已缓存成图标的条目可能要多刷一次
 
+### 已经显示成图标的旧文件：要清一次缩略图缓存（重要）
+
+这是实测踩到的坑：**资源管理器会把"图标"也缓存进 `thumbcache`**。所以在我们装上插件之前
+就已经浏览过的文件夹，里面的 `.webp` 文件仍然显示图标 —— 它不是没生效，是根本没再去问插件。
+
+实测证据：同一份 `000.webp`，在原路径返回 `thumbonly=none`，
+用同样的内容另存到新路径则立刻返回 `thumbonly=ok w=256 h=143`（说明插件和文件都没问题）。
+
+```powershell
+# 结束 explorer → 删除 %LOCALAPPDATA%\Microsoft\Windows\Explorer\thumbcache_*.db → 重启 explorer
+powershell -NoProfile -ExecutionPolicy Bypass -File thumb\install-thumbnail.ps1 -Action ClearCache
+```
+
+代价：桌面和任务栏会闪一下（约 2 秒），所有格式的缩略图缓存都会重建（第一次浏览稍慢）。
+新文件不受影响（没有旧缓存），会自动正常出缩略图。
+
 ## 验证（不靠肉眼）
 
 ```powershell
@@ -103,5 +119,5 @@ icononly=ok  w=256 h=256 …                                  ← 对照：图�
 - 只处理 `.webp`。AVIF/HEIC 没有解码器（见 `../HANDOFF.md` 的「待办」）。
 - 动画 webp 的缩略图是**第一帧**（不是动图预览，资源管理器也不支持）。
 - 比请求尺寸小的图**不放大**（返回原尺寸，由 shell 自己放大显示）。
-- 缩略图缓存：同一个文件被缓存过之后要等 F5 或缓存过期才会刷新。
+- 缩略图缓存：被缓存过的文件不会重新询问插件（装上插件前就已显示图标的文件夹要跑一次 `-Action ClearCache`）。
 - 损坏的 webp 会返回失败，shell 自动退回图标（不会画半张图）。

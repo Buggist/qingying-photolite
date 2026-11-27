@@ -19,7 +19,7 @@
 # 装完怎么生效：新打开/刷新一个文件夹（F5）。不需要重启 explorer.exe。
 
 param(
-    [ValidateSet('Status', 'Install', 'Uninstall')]
+    [ValidateSet('Status', 'Install', 'Uninstall', 'ClearCache')]
     [string]$Action = 'Status',
     [switch]$Force,
     [string]$DllDir = (Join-Path $env:ProgramFiles 'WebpThumb')
@@ -209,8 +209,47 @@ function Uninstall-Plugin {
     Write-Host '已卸载。资源管理器会在下一次刷新时退回通用图标。' -ForegroundColor Green
 }
 
+function Clear-ThumbnailCache {
+    if (-not (Test-Admin)) {
+        throw '需要管理员权限（要结束并重启资源管理器）。请用管理员身份运行 PowerShell。'
+    }
+
+    # thumbcache_*.db 被 explorer 一直拷着，必须让它先退出才能删。
+    # 删完再把 explorer 叫回来；万一没起来就再叫一次并给出提示。
+    $cacheDir = Join-Path $env:LOCALAPPDATA 'Microsoft\Windows\Explorer'
+    Write-Host '正在结束资源管理器...'
+    Get-Process explorer -ErrorAction SilentlyContinue | Stop-Process -Force
+    Start-Sleep -Milliseconds 1200
+
+    $deleted = 0
+    $failed = 0
+    if (Test-Path $cacheDir) {
+        Get-ChildItem -Path $cacheDir -Filter 'thumbcache_*.db' -ErrorAction SilentlyContinue | ForEach-Object {
+            try {
+                Remove-Item -LiteralPath $_.FullName -Force -ErrorAction Stop
+                $deleted++
+            }
+            catch { $failed++ }
+        }
+    }
+    Write-Host ("已删除缩略图缓存 {0} 个文件{1}" -f $deleted, $(if ($failed) { "，$failed 个删不掉" } else { '' }))
+
+    Write-Host '正在重启资源管理器...'
+    Start-Process explorer.exe
+    Start-Sleep -Milliseconds 1500
+    if (-not (Get-Process explorer -ErrorAction SilentlyContinue)) {
+        Start-Sleep -Milliseconds 1500
+        Start-Process explorer.exe
+        Write-Host '资源管理器第一次没起来，已经再启动一次；如果桌面还是空的，按 Ctrl+Shift+Esc 手动启动 explorer.exe' -ForegroundColor Yellow
+    }
+
+    Write-Host ''
+    Write-Host '缓存已清空。第一次浏览文件夹会慢一点（要重建缓存），之后正常。' -ForegroundColor Green
+    Write-Host '注意：这也清掉了别的格式的缩略图缓存 —— 它们会自己重建，不影响任何文件。' -ForegroundColor Yellow
+}
 switch ($Action) {
     'Status' { Show-Status }
     'Install' { Install-Plugin; Write-Host ''; Show-Status }
     'Uninstall' { Uninstall-Plugin; Write-Host ''; Show-Status }
+    'ClearCache' { Clear-ThumbnailCache }
 }
