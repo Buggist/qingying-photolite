@@ -1129,3 +1129,18 @@ python tools\cursor_png2mask.py 手绘图.png --name kArtOpen32 # 手绘 PNG/CUR
   旧的 `Overlay` 叠加层与 `DrawOverlay`、未使用的 `ClientW/ClientH`、`kOverlayIdleMs`。
 - 教训：一次失败的字符串拼接让 `main.cpp` 整体重复（WndProc 出现两次）。**改大文件用编辑工具或
   fossil revert 兜底，不要用长串 Replace 拼接。**
+
+## 附：WebP 缩略图插件（2026-11-28，独立组件，不在轻影内）
+
+资源管理器里 `.webp` 没有缩略图，但这事**不该由图片查看器承担**（用户明确表态），
+所以在同一个仓库里放了独立组件 `thumb/`，轻影本体一行没改：
+
+- `WebpThumb.dll`：实现 `IThumbnailProvider` + `IInitializeWithStream`，自带 libwebp 解码。
+  缩略图是 explorer 进程内加载的 in-proc COM，exe 当不了，所以必须是 DLL。
+- 安装：`thumb\install-thumbnail.ps1 -Action Install|Uninstall|Status`（需管理员）。
+  DLL 装到 `C:\Program Files\WebpThumb\`，注册写 **HKLM**。
+- **只认 HKLM**：同样两个键写在 HKCU 下时 `GetImage(SIIGBF_THUMBNAILONLY)` 返回
+  `0x80040154`，而同进程 `CoCreateInstance` 是 `S_OK` —— 这条 codepath 不采信每用户注册。
+- 验证：`thumb\test-thumb.ps1` 11 项（卸载基线 / 安装 / 静态·动画·24MP·alpha 的尺寸与像素 / 卸载退回图标）。
+  探针 `thumb\tests\thumbprobe.cpp` 直接调 `IShellItemImageFactory::GetImage`，不靠截图。
+- 细节、体积构成、已知限制见 `thumb/README.md`。
