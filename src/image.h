@@ -15,7 +15,7 @@ struct ImageDoc {
 
 // 解码第 0 帧为 32bppPBGRA（Direct2D 可直接用于绘制）
 bool LoadImage(IWICImagingFactory* wic, const std::wstring& path, ImageDoc& doc,
-               ComPtr<IWICFormatConverter>& outPixels, std::wstring& err);
+               ComPtr<IWICBitmapSource>& outPixels, std::wstring& err);
 
 // 用 Fant 重采样生成降采样副本（用于缩小时的高质量显示）
 bool ScaleImage(IWICImagingFactory* wic, IWICBitmapSource* src, UINT width, UINT height,

@@ -42,7 +42,7 @@ bool DecodeFull(const std::wstring& path, std::vector<BYTE>& out, UINT& width, U
     }
 
     ImageDoc doc;
-    ComPtr<IWICFormatConverter> full;
+    ComPtr<IWICBitmapSource> full;
     std::wstring err;
     if (!LoadImage(wic.Get(), path, doc, full, err)) return false;
 

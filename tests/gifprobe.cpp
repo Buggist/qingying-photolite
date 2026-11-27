@@ -100,10 +100,10 @@ void Probe(IWICImagingFactory* wic, const std::wstring& path) {
     printf("== %s\n", Narrow(path.c_str()).c_str());
 
     Com<IWICBitmapDecoder> dec;
-    if (FAILED(wic->CreateDecoderFromFilename(path.c_str(), nullptr, GENERIC_READ,
-                                              WICDecodeMetadataCacheOnDemand, dec.Put())) ||
-        !dec) {
-        printf("   打不开\n");
+    const HRESULT decHr = wic->CreateDecoderFromFilename(
+        path.c_str(), nullptr, GENERIC_READ, WICDecodeMetadataCacheOnDemand, dec.Put());
+    if (FAILED(decHr) || !dec) {
+        printf("   打不开 hr=0x%08lX\n", (unsigned long)decHr);
         return;
     }
     UINT count = 0;

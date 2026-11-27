@@ -73,7 +73,7 @@ int RunSelfTest(const std::wstring& inPath, const std::wstring& outPath, int can
     }
 
     ImageDoc doc;
-    ComPtr<IWICFormatConverter> pixels;
+    ComPtr<IWICBitmapSource> pixels;
     std::wstring err;
     const LONGLONG t0 = now();
     if (!LoadImage(wic.Get(), inPath, doc, pixels, err)) {
@@ -273,7 +273,7 @@ int RunUiTest(const std::wstring& imagePath, const std::wstring& outPath, int ca
     if (!renderer.Init(nullptr) || !renderer.AttachTarget(rt.Get())) return 6;
 
     ImageDoc doc;
-    ComPtr<IWICFormatConverter> pixels;
+    ComPtr<IWICBitmapSource> pixels;
     std::wstring err;
     const bool hasImage = !imagePath.empty() && LoadImage(wic.Get(), imagePath, doc, pixels, err);
 
@@ -502,6 +502,32 @@ bool ReadWicBitmap(IWICBitmap* bmp, UINT w, UINT h, std::vector<BYTE>& out) {
     return true;
 }
 
+// 静态图的五个采样点（和动画那边同样的位置与格式）。
+// 顺带把"源必须是 32bppPBGRA"这件事也验了 —— WebP 自带的解码路径必须先预乘再交给渲染层，
+// 万一哪天有人把预乘那步删了，这里会直接报出来（半透明像素的通道值会翻倍）。
+bool DumpStaticSamples(IWICBitmapSource* src, UINT w, UINT h, std::vector<std::wstring>& out) {
+    if (!src || w == 0 || h == 0) return false;
+    WICPixelFormatGUID fmt{};
+    if (FAILED(src->GetPixelFormat(&fmt)) ||
+        !IsEqualGUID(fmt, GUID_WICPixelFormat32bppPBGRA)) {
+        return false;
+    }
+    const UINT xs[] = {0, w - 1, w / 2, 0, w - 1};
+    const UINT ys[] = {0, 0, h / 2, h - 1, h - 1};
+    for (int i = 0; i < 5; ++i) {
+        WICRect rc{static_cast<INT>(xs[i]), static_cast<INT>(ys[i]), 1, 1};
+        BYTE p[4] = {0, 0, 0, 0};
+        if (FAILED(src->CopyPixels(&rc, 4, 4, p))) return false;
+        wchar_t buf[64];
+        swprintf(buf, 64, L"%u,%u=%u,%u,%u,%u", static_cast<unsigned>(xs[i]),
+                 static_cast<unsigned>(ys[i]), static_cast<unsigned>(p[2]),
+                 static_cast<unsigned>(p[1]), static_cast<unsigned>(p[0]),
+                 static_cast<unsigned>(p[3]));
+        out.push_back(buf);
+    }
+    return true;
+}
+
 }  // namespace
 
 // GIF 动画自检：合成对不对 + 渲染层是不是真把这一帧画出来了。
@@ -518,6 +544,9 @@ int RunGifTest(const std::wstring& gifPath, const std::wstring& outPath) {
     const bool opened = anim.Open(wic.Get(), gifPath);
     UiCheck chk;
     std::vector<std::vector<BYTE>> frames;
+    std::vector<std::wstring> staticSamples;   // 不是动画时：静态图的五个采样点
+    UINT staticW = 0;
+    UINT staticH = 0;
 
     if (opened) {
         const UINT count = anim.FrameCount();
@@ -527,13 +556,14 @@ int RunGifTest(const std::wstring& gifPath, const std::wstring& outPath) {
         bool delayOk = true;
         bool rectsOk = true;
         for (UINT i = 0; i < count; ++i) {
-            const Animation::Frame& f = anim.GetFrame(i);
+            AnimationFrameInfo f;
+            anim.GetFrameInfo(i, f);
             if (f.delayMs == 0) delayOk = false;
             if (f.width == 0 || f.height == 0 || f.left + f.width > cw || f.top + f.height > ch) {
                 rectsOk = false;
             }
             std::vector<BYTE> px;
-            if (!anim.RenderFrame(wic.Get(), i, px) ||
+            if (!anim.RenderFrame(i, px) ||
                 px.size() != static_cast<size_t>(cw) * ch * 4u) {
                 allRendered = false;
                 frames.push_back(std::vector<BYTE>());
@@ -552,22 +582,29 @@ int RunGifTest(const std::wstring& gifPath, const std::wstring& outPath) {
 
             // 往回跳：合成必须从头重放，结果等于顺序播放时的第 0 帧
             std::vector<BYTE> back;
-            chk.add(anim.RenderFrame(wic.Get(), 0, back) && back == frames.front(),
+            chk.add(anim.RenderFrame(0, back) && back == frames.front(),
                     L"backward_jump_replays");
 
             // 换一个实例直接跳到最后一帧：必须和一路顺序走过来的结果逐字节相同
             Animation fresh;
             std::vector<BYTE> direct;
             chk.add(fresh.Open(wic.Get(), gifPath) &&
-                        fresh.RenderFrame(wic.Get(), last, direct) && direct == frames[last],
+                        fresh.RenderFrame(last, direct) && direct == frames[last],
                     L"direct_jump_matches_sequential");
         }
     } else {
-        // 不是动画（单帧 GIF 就是这种情况）：必须还能当静态图正常打开
+        // 不是动画（单帧 GIF、静态 webp 就是这种情况）：必须还能当静态图正常打开
         ImageDoc doc;
-        ComPtr<IWICFormatConverter> px;
+        ComPtr<IWICBitmapSource> px;
         std::wstring err;
-        chk.add(LoadImage(wic.Get(), gifPath, doc, px, err), L"static_fallback_loads");
+        const bool loaded = LoadImage(wic.Get(), gifPath, doc, px, err);
+        chk.add(loaded, L"static_fallback_loads");
+        if (loaded && px) {
+            staticW = doc.width;
+            staticH = doc.height;
+            chk.add(DumpStaticSamples(px.Get(), staticW, staticH, staticSamples),
+                    L"static_samples_readable");
+        }
     }
 
     // 走一遍真实的 Direct2D 上传路径：把最后一帧推给渲染层，画到离屏画布上再读回来
@@ -622,12 +659,19 @@ int RunGifTest(const std::wstring& gifPath, const std::wstring& outPath) {
     if (f) {
         fwprintf(f, L"file=%ls\n", gifPath.c_str());
         fwprintf(f, L"animated=%d\n", opened ? 1 : 0);
+        if (!opened && staticW > 0 && staticH > 0) {
+            fwprintf(f, L"static=%ux%u\n", staticW, staticH);
+            for (const std::wstring& s : staticSamples) {
+                fwprintf(f, L"sample=static;%ls\n", s.c_str());
+            }
+        }
         if (opened) {
             const UINT cw = anim.Width();
             const UINT ch = anim.Height();
             fwprintf(f, L"canvas=%ux%u\nframes=%u\n", cw, ch, anim.FrameCount());
             for (UINT i = 0; i < anim.FrameCount(); ++i) {
-                const Animation::Frame& fr = anim.GetFrame(i);
+                AnimationFrameInfo fr;
+                anim.GetFrameInfo(i, fr);
                 const std::wstring hash = (i < frames.size() && !frames[i].empty()) ? HashOf(frames[i])
                                                                                   : L"na";
                 fwprintf(f, L"frame%u=rect=%u,%u,%u,%u delay=%u disposal=%d hash=%ls\n", i, fr.left,
@@ -714,7 +758,7 @@ int RunBench(const std::wstring& imagePath, const std::wstring& reportPath, int 
     const LONGLONG tRenderer = now();
 
     ImageDoc doc;
-    ComPtr<IWICFormatConverter> pixels;
+    ComPtr<IWICBitmapSource> pixels;
     std::wstring err;
     if (!LoadImage(wic.Get(), imagePath, doc, pixels, err)) {
         renderer.Shutdown();

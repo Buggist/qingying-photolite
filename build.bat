@@ -10,16 +10,19 @@ set RC=%MINGW%\windres.exe
 if not exist build mkdir build
 if not exist bin mkdir bin
 
-set CXXFLAGS=-std=c++17 -O2 -Wall -Wextra -Wno-unused-parameter -DUNICODE -D_UNICODE -DWINVER=0x0A00 -D_WIN32_WINNT=0x0A00 -DNOMINMAX -DWIN32_LEAN_AND_MEAN -ffunction-sections -fdata-sections
+set CXXFLAGS=-std=c++17 -O2 -Wall -Wextra -Wno-unused-parameter -DUNICODE -D_UNICODE -DWINVER=0x0A00 -D_WIN32_WINNT=0x0A00 -DNOMINMAX -DWIN32_LEAN_AND_MEAN -Ithird_party\libwebp\src -ffunction-sections -fdata-sections
 set LDFLAGS=-mwindows -static -static-libgcc -static-libstdc++ -Wl,--gc-sections -s
 set LIBS=-ld2d1 -ldwrite -lwindowscodecs -lole32 -luuid -lshell32 -lshlwapi -lcomdlg32 -luser32 -lgdi32 -ladvapi32
+
+rem libwebp decoder: build once (sources in third_party\libwebp, product not in repo)
+if not exist third_party\libwebp\libwebpdec.a (call tools\build-libwebp.bat || goto :err)
 
 echo [1/2] 编译资源
 "%RC%" -I res -i res\app.rc -o build\app.res.o
 if errorlevel 1 goto :err
 
 echo [2/2] 编译并链接
-"%CXX%" %CXXFLAGS% src\main.cpp src\cursors.cpp src\image.cpp src\animation.cpp src\render.cpp src\selftest.cpp src\ui.cpp src\theme.cpp src\mip.cpp src\pixels.cpp src\clipboard.cpp build\app.res.o -o bin\PhotoLite.exe %LDFLAGS% %LIBS%
+"%CXX%" %CXXFLAGS% src\main.cpp src\cursors.cpp src\image.cpp src\animation.cpp src\render.cpp src\selftest.cpp src\ui.cpp src\theme.cpp src\mip.cpp src\pixels.cpp src\clipboard.cpp src\webp.cpp build\app.res.o -o bin\PhotoLite.exe %LDFLAGS% %LIBS% third_party\libwebp\libwebpdec.a
 if errorlevel 1 goto :err
 
 echo.

@@ -9,7 +9,7 @@
 
 ## 现状（0.1 内核）
 
-`bin\PhotoLite.exe` 约 410 KB，已能看图/缩放/平移/旋转/翻页/全屏/幻灯片/删除/重命名/拖放，以及旋转后保存/另存为、粘贴剪贴板图片、动态 GIF 播放。
+`bin\PhotoLite.exe` 约 635 KB，已能看图/缩放/平移/旋转/翻页/全屏/幻灯片/删除/重命名/拖放，以及旋转后保存/另存为、粘贴剪贴板图片、动态 GIF 与动态 WebP 播放。
 缩放已做到"画完即最终画面"（预建 mip 金字塔，见下文），不再有先糊后清的过渡；
 缩放下限＝适应窗口比例（小图是 100%），手感与原版照片查看器一致。
 真实窗口交互已实测（见下节“已实测通过的项”），拖放、缩放、全屏、翻页、删除、重命名全部通过。
@@ -22,7 +22,8 @@ DPI：布局、字号、重命名对话框几何在 96/120/144/192 下都有**�
 |---|---|
 | `src/common.h` | 头文件集合、`ComPtr`（最小 COM 智能指针，不用 ATL/WRL） |
 | `src/image.cpp` | WIC 解码 → 32bppPBGRA、EXIF 0x0112 方向、目录枚举（`StrCmpLogicalW` 自然排序）、Fant 降采样 |
-| `src/animation.cpp` | 多帧 GIF：帧表（矩形/延时/disposal）、画布合成、透明叠加 |
+| `src/animation.cpp` | 动画门面 `Animation` + `AnimationSource` 接口；GIF 实现走 WIC 解码器 + 自建画布合成；WebP 实现见下一行 |
+| `src/webp.cpp` | 自带 libwebp 的 WebP 解码：静态图（`WebPDecodeBGRAInto` + 预乘）、动画（`WebPAnimDecoder` + `MODE_bgrA`） |
 | `src/render.cpp` | Direct2D 渲染：HwndRenderTarget / 离屏目标、位图创建、图像变换、DirectWrite 叠加层 |
 | `src/main.cpp` | 窗口过程、输入处理、视图状态、文件操作、全屏、拖放、重命名对话框、动画定时器 |
 | `src/pixels.cpp` | 像素旋转、EXIF 方向标签读写、按扩展名编码（保存/另存为/复制都用它） |
@@ -46,6 +47,8 @@ DPI：布局、字号、重命名对话框几何在 96/120/144/192 下都有**�
 - 编译器：`C:\Programming\mingw64`（g++ 13.2.0 / GNU Make / windres）。本机**没有** MSVC、.NET SDK、Rust。
 - `build.bat` 是唯一构建入口，产物 `bin\PhotoLite.exe`。
 - 静态链接 `-static -static-libgcc -static-libstdc++ -Wl,--gc-sections -s`。
+- 第三方：`third_party/libwebp`（libwebp 1.4.0，只解码，见那里的 `VENDORED.md`）。
+  `tools\build-libwebp.bat` 编出 `libwebpdec.a`；`build.bat` 发现它不在就自动先跑一次。`.a` 是构建中间物，不入库。
 
 ## 完整性级别（Integrity Level）—— 本项目最大的坑（2026-11-26 定案）
 
@@ -212,6 +215,11 @@ A 环境（Low）必挂、B 环境（Medium）0.7 秒弹出；我一直在错误
 - [x] 旋转后保存 / 另存为 / 粘贴：`tools\test-save.ps1`（见「保存 / 另存为 / 粘贴」）
 - [x] 幻灯片：工具条卡边、空格进/退：`tools\test-slideshow.ps1`（见「幻灯片」）
 - [x] 动态 GIF：`tools\test-gif.ps1` 27 项（见「GIF 动画」）
+- [x] 静态 + 动态 WebP（自带 libwebp）：`tools\test-webp.ps1` 23 项（见「WebP 支持」）
+- [ ] HEIC / HEIF：系统 HEIF 解码器在本机也是空壳（`MSHEIF.dll` 36 KB，同样 `0x88982F8B`），
+      现在双击会报「打不开」。用户说实际工作里没见过这两种文件，暂时**不做**；
+      但 `.heic/.heif` 的默认程序目前仍指向轻影，要在这两个格式上能用，得另找解码器（可选 libheif）
+      或先在「设置 → 默认应用」里把它们改回别的程序。
 - [ ] 大图首帧优化（适应窗口时先建 mip 再建全尺寸，可省约 100ms）
 - [ ] 与原版照片查看器做同条件启动耗时 / 内存对比（需窗口可见）
 - [ ] 用户想加的功能（当前只提了拖拽打开，已实现）
@@ -660,6 +668,10 @@ PNG/BMP/TIFF 无损，JPEG 用 `kSaveJpegQuality = 0.95`。
 
 ### 合成模型（`Animation`）
 
+> 2026-11-27 起这层被抽象成 `AnimationSource` 接口，下面的合成逻辑都在 `GifAnimation` 里；
+> 动画 webp 是另一个实现（合成交给 libwebp）。定时器、画布上传、复制/另存为那几处代码两边共用。
+> 详见后面的「WebP 支持」。
+
 - 画布 = 逻辑屏尺寸（第 0 帧的尺寸），预乘 `BGRA`；交给渲染层的永远是整张画布。
 - 逐帧：先对**上一帧**执行 disposal，再贴这一帧，`current_` 前进 —— 顺序反了就会把该清掉的留下。
 - `disposal=2`（恢复背景）：现代查看器/浏览器一律当**透明**处理（按规范铺背景色的话，带透明的动画会出现死色块）。
@@ -712,6 +724,102 @@ PNG/BMP/TIFF 无损，JPEG 用 `kSaveJpegQuality = 0.95`。
   B 段起真窗口跑 `anim-slow.gif`，用 `--verbose` 写进 `bin\photolite-test.log` 的 `anim: frame=… elapsed=…`
   确认定时器真在按帧延时换帧（`312,609,1203`）。
 - 另外拿 ffmpeg 生成的 320×240 / 20 帧 GIF 试过：全帧合成 86ms（约 4ms/帧，含打开），真窗口按 100ms 播放。
+
+## WebP 支持（2026-11-27）
+
+### 为什么要自带 libwebp
+
+Windows 的 WIC **注册了** WebP 解码器（`Get-AppxPackage` 里什么都没有，但 `IWICImagingFactory`
+能枚举到 `WebP Decoder`），所以很容易误以为"系统就能开"。实际本机：
+
+- `C:\Windows\System32\MSWebp.dll` 只有 **35 KB**，`MSHEIF.dll` 36 KB —— 都是空壳；
+- 任何 `.webp` 走 WIC 一律返回 `0x88982F8B`（`WINCODEC_ERR_COMPONENTINITIALIZEFAILURE`）；
+- 机器上并没有对应的 AppX 解码包，用户长期只能拿浏览器看 webp。
+
+结论：**不依赖系统组件**，静态链接一份 libwebp。代价是 exe 体积——用户特意问过这件事：
+
+| | 字节 |
+|---|---|
+| 接入前 `bin\PhotoLite.exe` | 419,840 |
+| 接入后 | **650,752** |
+| 增量 | **+230,912（≈ +225 KB）** |
+
+仍然是 `-static` 单文件、无 DLL 依赖。`libwebpdec.a` 本身 503 KB，链接器只拉进真正被调用的函数。
+（估算时说过 250~350 KB，实际更省，因为没编编码器，`dsp` 里大量 SSE/NEON 变体也被裁掉了。）
+
+### 两条解码路径
+
+都放在 `src/webp.cpp`，共同的入口是 `image.cpp`（`LoadImage` 对 `.webp` 先试自带解码器，失败再回落 WIC）和
+`Animation::Open`（先试 GIF，再试 WebP）。
+
+1. **静态图**：`WebPGetInfo` 拿尺寸 → `WebPDecodeBGRAInto` 解整文件 → **预乘** → `CreateBitmapFromMemory`。
+   libwebp 给的是**非预乘** BGRA，而渲染层要 PBGRA（Direct2D 的 `32bppPBGRA`）。
+   预乘就是 `c' = c * a / 255`，`a==0` 直接清零。漏了这步半透明边缘会发白，做了两次会发暗。
+   整文件解失败时（多帧 webp 用这个 API 本来就会失败）还有一手：用动画解码器取第一帧。
+2. **动画**：`WebPAnimDecoder`。它不是"解出一帧子矩形"，而是每次给**整张画布**，
+   子矩形贴哪儿、`dispose` 该不该清、`blend` 要不要混，全由 libwebp 按格式规定处理。
+   `options.color_mode = MODE_bgrA`（小写 a = **预乘**），省掉自己预乘这一步。
+   逐帧往前推 `WebPAnimDecoderGetNext`；往回跳（循环到第 1 帧）先 `WebPAnimDecoderReset` 再重放。
+
+### 与 GIF 的关系：`AnimationSource`
+
+动画层被拆成一个接口（`src/animation.h`）：
+
+```cpp
+class AnimationSource {           // Valid / FrameCount / Width / Height / DelayMs
+    bool RenderFrame(UINT index, std::vector<BYTE>& out);   // out = 整张画布（预乘 BGRA）
+    void GetFrameInfo(UINT index, AnimationFrameInfo& out) const;
+};
+```
+
+`GifAnimation`（WIC + 自己合成）和 `WebpAnimation`（libwebp 合成）各自实现，
+外层 `Animation` 只负责"先试哪个"。好处是**定时器、画布上传、复制/另存为拿当前帧这一整套都不用改**，
+GIF 那边的行为也逐字节不变（`tools\test-gif.ps1` 27 项一路全绿）。
+
+### 三个必须记住的 API 细节
+
+1. **`WebPDecodeBGRAInto` 的参数顺序**是 `(data, size, out, 缓冲区字节数, stride)`。
+   后两个写反了**不报错**，只是永远返回 NULL —— 一开始静态图和动画都"解不出来"，就是这里，
+   查了半天才发现是被自己传错的参数喂死的（库本身完全正常）。
+2. `WebPAnimDecoderGetNext` 给的 `timestamp` 是**这一帧结束的时刻**（首帧就等于它自己的时长），
+   所以帧 i 的时长 = `ts[i] - ts[i-1]`，**首帧直接用 `ts[0]`**。
+   按"`ts[i+1] - ts[i]`"算会整体往前错一帧（实测 250/100/300/150 读成 100/300/150/150）。
+3. 末帧没有"下一帧时间戳"可减，它的时长要用 `WebPAnimDecoderGetDemuxer` 拿回 demuxer，
+   再 `WebPDemuxGetFrame(N)` 读 ANMF 里的真值；`duration == 0`（"尽快"）兜成 100 ms，和 GIF 一致。
+
+另外：构建时没开 `WEBP_USE_THREAD`，所以 `WebPAnimDecoderOptionsInit` 之后必须把 `use_threads` 置 0。
+
+### 素材与验证
+
+- 素材（入库，共 318 字节）由 `tools\make-webp-fixtures.py` 生成：
+  先用标准库 `zlib` 手写 8 位 RGBA 的 PNG（逐像素可控），再交给 ffmpeg 用 `-lossless 1` 编成 webp。
+  中间文件丢在 `build\webp-fixtures`（不入库）。
+  - `webp-static.webp` 64×48：左半不透明红、右上整块 `alpha=0`、右下 `alpha=128` 的半透明绿。
+    期望采样值：`(0,0)=(220,40,40,255)`、`(63,0)=(0,0,0,0)`、`(63,47)=(20,90,30,128)`
+    —— 最后一组就是"预乘对不对"的判据（`40*128/255=20`，`180*128/255=90`，`60*128/255=30`）。
+  - `webp-anim.webp` 32×24：4 帧整屏纯色（红/绿/蓝/白），延时 **250/100/300/150 ms**，
+    四个值故意互不相同 —— 写死 100ms、或整体错一帧，都会立刻被抓出来。
+    编码完用脚本把 ANMF 里的 duration 直接改写：ffmpeg 的 concat 输入按 25fps 量化帧时长
+    （250ms→240ms），末帧还会被补帧搅成别的值，那是编码器的量化副作用，不是我们要测的东西。
+- `--test-gif <文件> <报告.txt>` 现在对**静态图**也输出 `static=WxH` 与五个采样点
+  （`sample=static;x,y=r,g,b,a`），并先断言源格式是 `32bppPBGRA`：
+  哪天有人把预乘那步删了，"忘了预乘"会直接报 `static_samples_readable` FAIL。
+- `tools\test-webp.ps1`：**23 项**。A 段静态（尺寸/不透明/全透明/半透明预乘）、
+  B 段动画（帧数、每帧延时、4 帧 × 5 个采样点全对、往回跳重放、直接跳末帧逐字节一致）、
+  C 段真窗口（`webp-anim.webp` 跑 1.5 秒，用 `bin\photolite-test.log` 的 `anim: frame=… elapsed=…`
+  确认定时器按 250/100/300/150 换帧，实测 `250,359,656,1062,1156`）、
+  D 段渲染层（`--uitest` 把静态 webp 走一遍真实的 Direct2D 上传，布局自检零 FAIL）。
+- 另外手工验过**有损 VP8**（更接近真实世界的 webp）：带 alpha 的 64×48（`-quality 75`）
+  与 1200×800 大图（`-quality 80`）都能打开，alpha 保留（`20,90,30,128` / `130` / `163`）。
+- 动画合成用 ffmpeg 产的 320×240 / 15 帧动态 webp 交叉验证过：15 帧逐帧合成、
+  帧表里带子矩形（`rect=0,0,320,199`）也正确。
+
+### 已知边界
+
+- 不支持写 webp（`另存为` 里没有 `.webp` 选项）：要编码就得编进编码器，体积不值当。
+  所以 `.webp` 打开后按「保存」会走"写不进原格式，改用另存为"的既有提示。
+- 动画 webp 的 ICC/EXIF 一律忽略（GIF 那边同样没处理）。
+- 画布上限沿用 `kMaxCanvasPixels = 64M` 像素。
 
 ## 正式安装位置与「设为默认看图程序」（2026-11-27）
 

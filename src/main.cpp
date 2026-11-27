@@ -455,7 +455,7 @@ bool SyncAnimCanvas(const std::vector<BYTE>& pixels, UINT w, UINT h) {
 
 bool ShowAnimationFrame(UINT index) {
     std::vector<BYTE> pixels;
-    if (!g.anim.RenderFrame(g.wic.Get(), index, pixels)) return false;
+    if (!g.anim.RenderFrame(index, pixels)) return false;
 
     const UINT w = g.anim.Width();
     const UINT h = g.anim.Height();
@@ -537,7 +537,7 @@ bool LoadCurrent(int idx, bool keepView, bool quiet) {
 
     // 先把新图完整读出来，成了再换掉屏幕上的内容 —— 中途失败不能把正在看的图弄没
     ImageDoc doc;
-    ComPtr<IWICFormatConverter> pixels;
+    ComPtr<IWICBitmapSource> pixels;
     std::wstring err;
 
     // GIF 先按"多帧"试一次：确实是动画就走合成路径，第 0 帧由合成本身给出，

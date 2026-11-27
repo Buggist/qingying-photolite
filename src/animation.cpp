@@ -43,30 +43,85 @@ int DisposeKind(UINT raw) {
     }
 }
 
-}  // namespace
+// GIF 的帧源：WIC 解码 + 自己合成（子矩形 / disposal / 透明）
+class GifAnimation final : public AnimationSource {
+public:
+    explicit GifAnimation(IWICImagingFactory* wic) : wic_(wic) {}
 
-void Animation::Close() {
-    decoder_.Reset();
-    frames_.clear();
-    frames_.shrink_to_fit();
-    width_ = 0;
-    height_ = 0;
-    canvas_.clear();
-    canvas_.shrink_to_fit();
-    current_ = -1;
-    backup_.clear();
-    backup_.shrink_to_fit();
-    backupValid_ = false;
-    backupLeft_ = backupTop_ = backupWidth_ = backupHeight_ = 0;
-}
+    bool Open(const std::wstring& path);
 
-bool Animation::Open(IWICImagingFactory* wic, const std::wstring& path) {
-    Close();
-    if (!wic || path.empty()) return false;
+    bool Valid() const override { return static_cast<bool>(decoder_) && frames_.size() > 1; }
+    UINT FrameCount() const override { return static_cast<UINT>(frames_.size()); }
+    UINT Width() const override { return width_; }
+    UINT Height() const override { return height_; }
+    UINT DelayMs(UINT index) const override {
+        if (index >= frames_.size()) return kDefaultDelayMs;
+        return frames_[index].delayMs;
+    }
+    bool RenderFrame(UINT index, std::vector<BYTE>& out) override;
+    void GetFrameInfo(UINT index, AnimationFrameInfo& out) const override {
+        if (index >= frames_.size()) {
+            out = AnimationFrameInfo{};
+            return;
+        }
+        const Frame& f = frames_[index];
+        out = AnimationFrameInfo{};
+        out.left = f.rect.left;
+        out.top = f.rect.top;
+        out.width = f.rect.width;
+        out.height = f.rect.height;
+        out.delayMs = f.delayMs;
+        out.disposal = f.disposal;
+    }
+
+private:
+    struct Rect {
+        UINT left = 0;
+        UINT top = 0;
+        UINT width = 0;
+        UINT height = 0;
+    };
+
+    // 一帧在画布上的位置、停留时间与"退场"方式
+    struct Frame {
+        Rect rect;
+        UINT delayMs = kDefaultDelayMs;
+        int disposal = 1;   // 1 = 保留，2 = 恢复背景，3 = 恢复上一帧
+    };
+
+    bool ReadFrames();
+    bool DecodeFramePixels(UINT index, std::vector<BYTE>& pixels, UINT& w, UINT& h);
+    void Restart();
+    void ApplyDisposal(const Frame& frame);
+    void SaveBackup(const Frame& frame);
+    void RestoreBackup(const Frame& frame);
+    void ClearRect(const Frame& frame);
+    void Blit(const Frame& frame, const std::vector<BYTE>& pixels, UINT w, UINT h);
+
+    IWICImagingFactory* wic_ = nullptr;
+    ComPtr<IWICBitmapDecoder> decoder_;
+    std::vector<Frame> frames_;
+    UINT width_ = 0;
+    UINT height_ = 0;
+
+    std::vector<BYTE> canvas_;      // 当前显示状态（画布尺寸）
+    int current_ = -1;              // canvas_ 对应第几帧；-1 表示还没画过
+
+    // disposal = 3（恢复上一帧）要用的"画之前的样子"，只存那一帧自己的矩形
+    std::vector<BYTE> backup_;
+    UINT backupLeft_ = 0;
+    UINT backupTop_ = 0;
+    UINT backupWidth_ = 0;
+    UINT backupHeight_ = 0;
+    bool backupValid_ = false;
+};
+
+bool GifAnimation::Open(const std::wstring& path) {
+    if (!wic_ || path.empty()) return false;
 
     ComPtr<IWICBitmapDecoder> decoder;
-    if (FAILED(wic->CreateDecoderFromFilename(path.c_str(), nullptr, GENERIC_READ,
-                                              WICDecodeMetadataCacheOnDemand, decoder.Put())) ||
+    if (FAILED(wic_->CreateDecoderFromFilename(path.c_str(), nullptr, GENERIC_READ,
+                                               WICDecodeMetadataCacheOnDemand, decoder.Put())) ||
         !decoder) {
         return false;
     }
@@ -89,22 +144,19 @@ bool Animation::Open(IWICImagingFactory* wic, const std::wstring& path) {
         w == 0 || h == 0) {
         return false;
     }
-    if (static_cast<unsigned long long>(w) * h > kMaxCanvasPixels) return false;
+    if (static_cast<unsigned long long>(w) * h > Animation::kMaxCanvasPixels) return false;
 
     decoder_ = std::move(decoder);
     width_ = w;
     height_ = h;
 
-    if (!ReadFrames(wic)) {
-        Close();
-        return false;
-    }
+    if (!ReadFrames()) return false;
     canvas_.assign(static_cast<size_t>(width_) * height_ * 4u, 0);
     current_ = -1;
     return true;
 }
 
-bool Animation::ReadFrames(IWICImagingFactory*) {
+bool GifAnimation::ReadFrames() {
     UINT count = 0;
     if (FAILED(decoder_->GetFrameCount(&count))) return false;
 
@@ -120,8 +172,8 @@ bool Animation::ReadFrames(IWICImagingFactory*) {
         if (FAILED(frame->GetSize(&fw, &fh)) || fw == 0 || fh == 0) return false;
 
         Frame f;
-        f.width = fw;
-        f.height = fh;
+        f.rect.width = fw;
+        f.rect.height = fh;
         f.delayMs = kDefaultDelayMs;
 
         ComPtr<IWICMetadataQueryReader> meta;
@@ -132,23 +184,27 @@ bool Animation::ReadFrames(IWICImagingFactory*) {
             UINT disposal = 1;
             if (ReadUint(meta.Get(), L"/imgdesc/Left", left) &&
                 ReadUint(meta.Get(), L"/imgdesc/Top", top)) {
-                f.left = left;
-                f.top = top;
+                f.rect.left = left;
+                f.rect.top = top;
             }
-            if (ReadUint(meta.Get(), L"/grctlext/Delay", delayCs)) f.delayMs = DelayFromCentiseconds(delayCs);
-            if (ReadUint(meta.Get(), L"/grctlext/Disposal", disposal)) f.disposal = DisposeKind(disposal);
+            if (ReadUint(meta.Get(), L"/grctlext/Delay", delayCs)) {
+                f.delayMs = DelayFromCentiseconds(delayCs);
+            }
+            if (ReadUint(meta.Get(), L"/grctlext/Disposal", disposal)) {
+                f.disposal = DisposeKind(disposal);
+            }
         }
 
         // 位置或尺寸越界的坏文件：钳进画布，别让后面的合成都去越界读写
-        if (f.left >= width_) f.left = 0;
-        if (f.top >= height_) f.top = 0;
-        f.width = std::min(f.width, width_ - f.left);
-        f.height = std::min(f.height, height_ - f.top);
-        if (f.width == 0 || f.height == 0) {
-            f.left = 0;
-            f.top = 0;
-            f.width = std::min(fw, width_);
-            f.height = std::min(fh, height_);
+        if (f.rect.left >= width_) f.rect.left = 0;
+        if (f.rect.top >= height_) f.rect.top = 0;
+        f.rect.width = std::min(f.rect.width, width_ - f.rect.left);
+        f.rect.height = std::min(f.rect.height, height_ - f.rect.top);
+        if (f.rect.width == 0 || f.rect.height == 0) {
+            f.rect.left = 0;
+            f.rect.top = 0;
+            f.rect.width = std::min(fw, width_);
+            f.rect.height = std::min(fh, height_);
         }
 
         frames_.push_back(f);
@@ -156,20 +212,14 @@ bool Animation::ReadFrames(IWICImagingFactory*) {
     return frames_.size() > 1;
 }
 
-UINT Animation::DelayMs(UINT index) const {
-    if (index >= frames_.size()) return kDefaultDelayMs;
-    return frames_[index].delayMs;
-}
-
-bool Animation::DecodeFramePixels(IWICImagingFactory* wic, UINT index, std::vector<BYTE>& pixels,
-                                  UINT& w, UINT& h) {
-    if (!decoder_ || !wic) return false;
+bool GifAnimation::DecodeFramePixels(UINT index, std::vector<BYTE>& pixels, UINT& w, UINT& h) {
+    if (!decoder_ || !wic_) return false;
 
     ComPtr<IWICBitmapFrameDecode> frame;
     if (FAILED(decoder_->GetFrame(index, frame.Put())) || !frame) return false;
 
     ComPtr<IWICFormatConverter> conv;
-    if (FAILED(wic->CreateFormatConverter(conv.Put())) || !conv) return false;
+    if (FAILED(wic_->CreateFormatConverter(conv.Put())) || !conv) return false;
     if (FAILED(conv->Initialize(frame.Get(), GUID_WICPixelFormat32bppPBGRA, WICBitmapDitherTypeNone,
                                 nullptr, 0.0, WICBitmapPaletteTypeCustom))) {
         return false;
@@ -183,22 +233,22 @@ bool Animation::DecodeFramePixels(IWICImagingFactory* wic, UINT index, std::vect
     return true;
 }
 
-void Animation::Restart() {
+void GifAnimation::Restart() {
     canvas_.assign(canvas_.size(), 0);
     current_ = -1;
     backupValid_ = false;
 }
 
-void Animation::Blit(const Frame& f, const std::vector<BYTE>& pixels, UINT w, UINT h) {
-    const UINT copyW = std::min(f.width, w);
-    const UINT copyH = std::min(f.height, h);
+void GifAnimation::Blit(const Frame& f, const std::vector<BYTE>& pixels, UINT w, UINT h) {
+    const UINT copyW = std::min(f.rect.width, w);
+    const UINT copyH = std::min(f.rect.height, h);
     if (copyW == 0 || copyH == 0) return;
 
     const size_t dstStride = static_cast<size_t>(width_) * 4u;
     const size_t srcStride = static_cast<size_t>(w) * 4u;
     for (UINT y = 0; y < copyH; ++y) {
-        BYTE* dst = canvas_.data() + static_cast<size_t>(f.top + y) * dstStride +
-                    static_cast<size_t>(f.left) * 4u;
+        BYTE* dst = canvas_.data() + static_cast<size_t>(f.rect.top + y) * dstStride +
+                    static_cast<size_t>(f.rect.left) * 4u;
         const BYTE* src = pixels.data() + static_cast<size_t>(y) * srcStride;
         for (UINT x = 0; x < copyW; ++x, dst += 4, src += 4) {
             const BYTE a = src[3];
@@ -220,25 +270,25 @@ void Animation::Blit(const Frame& f, const std::vector<BYTE>& pixels, UINT w, UI
     }
 }
 
-void Animation::ClearRect(const Frame& f) {
-    if (f.width == 0 || f.height == 0 || canvas_.empty()) return;
+void GifAnimation::ClearRect(const Frame& f) {
+    if (f.rect.width == 0 || f.rect.height == 0 || canvas_.empty()) return;
     const size_t stride = static_cast<size_t>(width_) * 4u;
-    for (UINT y = 0; y < f.height; ++y) {
-        BYTE* row = canvas_.data() + static_cast<size_t>(f.top + y) * stride +
-                    static_cast<size_t>(f.left) * 4u;
-        memset(row, 0, static_cast<size_t>(f.width) * 4u);
+    for (UINT y = 0; y < f.rect.height; ++y) {
+        BYTE* row = canvas_.data() + static_cast<size_t>(f.rect.top + y) * stride +
+                    static_cast<size_t>(f.rect.left) * 4u;
+        memset(row, 0, static_cast<size_t>(f.rect.width) * 4u);
     }
 }
 
-void Animation::SaveBackup(const Frame& f) {
-    backupLeft_ = f.left;
-    backupTop_ = f.top;
-    backupWidth_ = f.width;
-    backupHeight_ = f.height;
-    backup_.resize(static_cast<size_t>(f.width) * f.height * 4u);
+void GifAnimation::SaveBackup(const Frame& f) {
+    backupLeft_ = f.rect.left;
+    backupTop_ = f.rect.top;
+    backupWidth_ = f.rect.width;
+    backupHeight_ = f.rect.height;
+    backup_.resize(static_cast<size_t>(f.rect.width) * f.rect.height * 4u);
     const size_t stride = static_cast<size_t>(width_) * 4u;
-    const size_t rowBytes = static_cast<size_t>(f.width) * 4u;
-    for (UINT y = 0; y < f.height; ++y) {
+    const size_t rowBytes = static_cast<size_t>(f.rect.width) * 4u;
+    for (UINT y = 0; y < f.rect.height; ++y) {
         memcpy(backup_.data() + static_cast<size_t>(y) * rowBytes,
                canvas_.data() + static_cast<size_t>(backupTop_ + y) * stride +
                    static_cast<size_t>(backupLeft_) * 4u,
@@ -247,23 +297,23 @@ void Animation::SaveBackup(const Frame& f) {
     backupValid_ = true;
 }
 
-void Animation::RestoreBackup(const Frame& f) {
-    if (!backupValid_ || f.width != backupWidth_ || f.height != backupHeight_) {
+void GifAnimation::RestoreBackup(const Frame& f) {
+    if (!backupValid_ || f.rect.width != backupWidth_ || f.rect.height != backupHeight_) {
         // 备份对不上（坏文件）：当成"恢复背景"，至少不会把上一帧的残影留在画布上
         ClearRect(f);
         return;
     }
     const size_t stride = static_cast<size_t>(width_) * 4u;
-    const size_t rowBytes = static_cast<size_t>(f.width) * 4u;
-    for (UINT y = 0; y < f.height; ++y) {
-        memcpy(canvas_.data() + static_cast<size_t>(f.top + y) * stride +
-                   static_cast<size_t>(f.left) * 4u,
+    const size_t rowBytes = static_cast<size_t>(f.rect.width) * 4u;
+    for (UINT y = 0; y < f.rect.height; ++y) {
+        memcpy(canvas_.data() + static_cast<size_t>(f.rect.top + y) * stride +
+                   static_cast<size_t>(f.rect.left) * 4u,
                backup_.data() + static_cast<size_t>(y) * rowBytes, rowBytes);
     }
     backupValid_ = false;
 }
 
-void Animation::ApplyDisposal(const Frame& f) {
+void GifAnimation::ApplyDisposal(const Frame& f) {
     if (f.disposal == 2) {
         // "恢复背景"：GIF 规范说是铺背景色，但现代查看器（含浏览器）一律当透明处理，
         // 否则带透明的动画会出现一块死色。这里跟浏览器一致。
@@ -274,7 +324,7 @@ void Animation::ApplyDisposal(const Frame& f) {
     }
 }
 
-bool Animation::RenderFrame(IWICImagingFactory* wic, UINT index, std::vector<BYTE>& out) {
+bool GifAnimation::RenderFrame(UINT index, std::vector<BYTE>& out) {
     if (!Valid() || index >= frames_.size()) return false;
     if (canvas_.size() != static_cast<size_t>(width_) * height_ * 4u) return false;
 
@@ -290,7 +340,7 @@ bool Animation::RenderFrame(IWICImagingFactory* wic, UINT index, std::vector<BYT
         std::vector<BYTE> pixels;
         UINT w = 0;
         UINT h = 0;
-        if (!DecodeFramePixels(wic, next, pixels, w, h)) {
+        if (!DecodeFramePixels(next, pixels, w, h)) {
             Restart();
             return false;
         }
@@ -304,4 +354,52 @@ bool Animation::RenderFrame(IWICImagingFactory* wic, UINT index, std::vector<BYT
 
     out = canvas_;
     return true;
+}
+
+}  // namespace
+
+std::unique_ptr<AnimationSource> CreateGifAnimation(IWICImagingFactory* wic,
+                                                    const std::wstring& path) {
+    auto anim = std::make_unique<GifAnimation>(wic);
+    if (!anim->Open(path)) return nullptr;
+    return anim;
+}
+
+// ---------------------------------------------------------------------------
+
+bool Animation::Open(IWICImagingFactory* wic, const std::wstring& path) {
+    Close();
+    if (path.empty()) return false;
+
+    // 先 GIF（Windows 自带解码器），再 WebP（我们自带的 libwebp）。
+    // 只认"确实是多帧"的才返回 true，单帧的交给普通的静态图路径。
+    if (auto gif = CreateGifAnimation(wic, path)) {
+        source_ = std::move(gif);
+        return true;
+    }
+    if (auto webp = CreateWebpAnimation(path)) {
+        source_ = std::move(webp);
+        return true;
+    }
+    return false;
+}
+
+void Animation::Close() { source_.reset(); }
+
+UINT Animation::DelayMs(UINT index) const {
+    if (!source_) return 100;
+    return source_->DelayMs(index);
+}
+
+void Animation::GetFrameInfo(UINT index, AnimationFrameInfo& out) const {
+    if (!source_) {
+        out = AnimationFrameInfo{};
+        return;
+    }
+    source_->GetFrameInfo(index, out);
+}
+
+bool Animation::RenderFrame(UINT index, std::vector<BYTE>& out) {
+    if (!source_) return false;
+    return source_->RenderFrame(index, out);
 }

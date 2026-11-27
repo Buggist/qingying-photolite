@@ -1,4 +1,5 @@
 #include "image.h"
+#include "webp.h"
 
 #include <cwctype>
 #include <cstring>
@@ -83,10 +84,26 @@ std::vector<std::wstring> ListImagesInFolder(const std::wstring& dir) {
 }
 
 bool LoadImage(IWICImagingFactory* wic, const std::wstring& path, ImageDoc& doc,
-               ComPtr<IWICFormatConverter>& outPixels, std::wstring& err) {
+               ComPtr<IWICBitmapSource>& outPixels, std::wstring& err) {
     if (!wic) {
         err = L"WIC 未初始化";
         return false;
+    }
+
+    // WebP 先走自带的 libwebp：Windows 自带的那个解码器在很多机器上只是空壳
+    // （本机 MSWebp.dll 只有 35KB，任何 webp 都返回 0x88982F8B 初始化失败）。
+    // 解不了就继续往下走 WIC —— 万一将来系统解码器可用，还能兜住。
+    if (IsWebpPath(path)) {
+        UINT ww = 0;
+        UINT hh = 0;
+        if (DecodeWebpStill(wic, path, outPixels, ww, hh, err)) {
+            doc.path = path;
+            doc.exifOrientation = 1;
+            doc.initialRotation = 0;
+            doc.width = ww;
+            doc.height = hh;
+            return true;
+        }
     }
 
     ComPtr<IWICBitmapDecoder> decoder;
@@ -147,7 +164,7 @@ bool LoadImage(IWICImagingFactory* wic, const std::wstring& path, ImageDoc& doc,
 
     doc.width = w;
     doc.height = h;
-    outPixels = std::move(conv);
+    outPixels.Set(conv.Get());
     return true;
 }
 
