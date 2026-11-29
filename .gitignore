@@ -25,3 +25,6 @@ photolite-*.log
 .idea/
 Thumbs.db
 desktop.ini
+
+# fossil git export 自己写的镜像状态
+.mirror_state/
