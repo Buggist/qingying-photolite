@@ -3,7 +3,7 @@
 用 Win32 + Direct2D 写的轻量看图软件，目标是替代 Windows 自带的旧版「照片查看器」：
 **同样轻快，但源码开放，可以随便加功能。**
 
-**[English](README.md)** · [开发笔记（中文，80 KB）](HANDOFF.md) · MIT 许可
+**[English](README.md)** · [开发笔记（中文，80 KB）](HANDOFF.md) · MIT 许可 · 作者：刘子赫（[@buggist](https://github.com/buggist)）
 
 ![轻影窗口](docs/screenshot-window.png)
 
