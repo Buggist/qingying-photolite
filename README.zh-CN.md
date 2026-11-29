@@ -15,7 +15,7 @@ Windows 10/11 自带的「照片」是 UWP 应用，几百 MB、启动慢；旧�
 
 | | 轻影 0.5 | 照片查看器（Win7/8.1） | Windows「照片」 |
 |---|---|---|---|
-| 磁盘占用 | **单文件 635 KB** | 1.73 MB + rundll32 宿主 | 几百 MB（AppX） |
+| 磁盘占用 | **单文件 636 KB** | 1.73 MB + rundll32 宿主 | 几百 MB（AppX） |
 | 运行时依赖 | 无（全静态链接） | 系统自带 | .NET / UWP 栈 |
 | 源码可得 | **有（MIT）** | 没有 | 没有 |
 | 动态 GIF / WebP | 都支持 | 只支持 GIF | 都支持 |
@@ -50,7 +50,7 @@ Windows 10/11 自带的「照片」是 UWP 应用，几百 MB、启动慢；旧�
 Windows 的 WIC 里虽然注册了 WebP 解码器，但很多机器上 `MSWebp.dll` 只有 35 KB 是个空壳：
 不装微软的「Webp Image Extensions」的话，任何 `.webp` 都返回 `0x88982F8B`。
 所以轻影静态链接了一份只含解码的 [libwebp 1.4.0](third_party/libwebp/VENDORED.md)，
-代价是 **+225 KB**（419 KB → 650 KB），不增加任何文件。
+代价是 **+225 KB**（419 KB → 636 KB），不增加任何文件。
 
 ## 快捷键
 
@@ -159,9 +159,16 @@ tools/          构建与测试脚本
 tests/          测试素材生成脚本、夹具、自检输出（输出不入库）
 docs/           截图
 HANDOFF.md      开发笔记：架构、踩过的坑、实测数据
+CONTRIBUTING.md 贡献指南（含 DCO 署名要求）
+TRADEMARK.md    项目名与图标的使用说明
 ```
 
-## 许可
+## 许可与商标
 
 MIT，见 [LICENSE](LICENSE)。随附的 libwebp 是 BSD-3-Clause，见
 [third_party/libwebp/COPYING](third_party/libwebp/COPYING) 与 [THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md)。
+
+MIT 只覆盖**代码**：项目名（轻影 / PhotoLite）和应用图标**不随许可授予**。
+欢迎分支再发布，但请换个名字和图标，别让人误以为是上游官方版本——理由见 [TRADEMARK.md](TRADEMARK.md)。
+
+想参与开发请看 [CONTRIBUTING.md](CONTRIBUTING.md)；提交请带一行 `Signed-off-by`（采用 DCO，不需要签 CLA）。

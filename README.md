@@ -15,7 +15,7 @@ dependency-free and hackable:
 
 | | PhotoLite 0.5 | PhotoViewer.dll (Win7/8.1) | Windows Photos |
 |---|---|---|---|
-| Size on disk | **1 file, 635 KB** | 1.73 MB + rundll32 host | hundreds of MB (AppX) |
+| Size on disk | **1 file, 636 KB** | 1.73 MB + rundll32 host | hundreds of MB (AppX) |
 | Runtime dependencies | none (statically linked) | system | .NET / UWP stack |
 | Source available | **yes (MIT)** | no | no |
 | Animated GIF / WebP | yes | GIF only | yes |
@@ -58,7 +58,7 @@ saved as a still image only.
 Windows registers a WebP decoder in WIC, but on many machines `MSWebp.dll` is a 35 KB stub:
 every `.webp` fails with `0x88982F8B` unless you install Microsoft's "Webp Image Extensions"
 AppX. So PhotoLite links a decode-only build of [libwebp 1.4.0](third_party/libwebp/VENDORED.md)
-statically. That cost **+225 KB** (from 419 KB to 650 KB) and no extra files.
+statically. That cost **+225 KB** (from 419 KB to 636 KB) and no extra files.
 
 ## Build
 
@@ -111,8 +111,15 @@ honors machine-wide registration for this extension point (measured — see `thu
 - Some HIPS/AV products (e.g. Huorong on the development machine) block delete/rename of a
   freshly built exe in the project folder; see "Troubleshooting" in the Chinese README.
 
-## License
+## License and trademark
 
 MIT — see [LICENSE](LICENSE). Bundled libwebp is BSD-3-Clause; see
 [third_party/libwebp/COPYING](third_party/libwebp/COPYING) and
 [THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md).
+
+The MIT license covers **code only**. The project name (轻影 / PhotoLite) and the application
+icon are **not** granted with it — forks are welcome, just give yours a different name and icon.
+Details: [TRADEMARK.md](TRADEMARK.md).
+
+Contributions are welcome — please read [CONTRIBUTING.md](CONTRIBUTING.md).
+Commits should carry a `Signed-off-by` line (DCO, no CLA required).
