@@ -1300,7 +1300,7 @@ void ShowHelpDialog() {
                 L"Ctrl+S：保存（把转过的朝向写进文件，尽量不重新编码）\n"
                 L"Ctrl+Shift+S：另存为\n\n"
                 L"把图片或文件夹直接拖进窗口也可以打开。\n\n"
-                L"作者：刘子赫（GitHub @buggist）\n"
+                L"作者：刘子赫（Zihe Liu / GitHub @buggist）\n"
                 L"MIT 许可：可自由使用、修改与再分发（保留版权声明即可）\n"
                 L"项目名与图标不随代码许可一并授予（见 TRADEMARK.md）",
                 L"轻影 帮助", MB_ICONINFORMATION | MB_OK);
