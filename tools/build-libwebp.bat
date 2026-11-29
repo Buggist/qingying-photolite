@@ -5,8 +5,16 @@ rem Output: third_party\libwebp\libwebpdec.a  (not kept in the repo; rebuild any
 setlocal
 cd /d "%~dp0\.."
 
-set GCC=C:\Programming\mingw64\bin\gcc.exe
-set AR=C:\Programming\mingw64\bin\ar.exe
+rem MinGW-w64: %%MINGW%% first, then PATH, then the default install location.
+if not defined MINGW for %%P in (gcc.exe) do if not "%%~$PATH:P"=="" set "MINGW=%%~dp$PATH:P"
+if not defined MINGW if exist "C:\Programming\mingw64\bin\gcc.exe" set "MINGW=C:\Programming\mingw64\bin"
+if not defined MINGW (
+  echo BUILD FAILED: MinGW-w64 gcc not found. Set MINGW or add it to PATH.
+  exit /b 1
+)
+if "%MINGW:~-1%"=="\" set "MINGW=%MINGW:~0,-1%"
+set GCC=%MINGW%\gcc.exe
+set AR=%MINGW%\ar.exe
 set SRC=third_party\libwebp\src
 set OBJ=build\libwebp\obj
 

@@ -1,4 +1,4 @@
-# Hand-cursor art regression. Pure file checks: no mouse, no keyboard, no window.
+﻿# Hand-cursor art regression. Pure file checks: no mouse, no keyboard, no window.
 # Source of truth is art\hand-open-32.png / art\hand-grab-32.png (user's hand-drawn
 # 32x32 pixel art, standardised by tools\cursor_standardize.py). checks:
 # 1) art source files exist
@@ -15,7 +15,9 @@ $culture = [System.Globalization.CultureInfo]::InvariantCulture
 [System.Threading.Thread]::CurrentThread.CurrentCulture = $culture
 
 $root = Split-Path -Parent $PSScriptRoot
-$py = 'C:\Users\Administrator\.dsh\dsh-runtimes\dsh-primary-runtime\dependencies\python\python.exe'
+# python：优先用 $env:PYTHON 或 PATH 里的 python
+$py = if ($env:PYTHON) { $env:PYTHON } else { (Get-Command python -ErrorAction SilentlyContinue).Source }
+if (-not $py) { Write-Host 'FAIL  python-not-found  （装个 python 或设 $env:PYTHON）'; exit 1 }
 if (-not (Test-Path $py)) { Write-Host "FAIL  python-not-found  $py"; exit 1 }
 $env:PYTHONIOENCODING = 'utf-8'
 $mask = Join-Path $root 'tools\cursor_png2mask.py'

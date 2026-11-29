@@ -236,7 +236,7 @@ struct UiCheck {
 
 // 界面离屏渲染：核对菜单条 / 工具条 / 图标；uiScale 模拟目标 DPI
 int RunUiTest(const std::wstring& imagePath, const std::wstring& outPath, int canvasW, int canvasH,
-              int mode, float uiScale) {
+              int mode, float uiScale, bool showTip) {
     if (canvasW <= 0) canvasW = 1100;
     if (canvasH <= 0) canvasH = 760;
     if (!(uiScale > 0.0f)) uiScale = 1.0f;
@@ -395,7 +395,8 @@ int RunUiTest(const std::wstring& imagePath, const std::wstring& outPath, int ca
     model.fitMode = true;
     model.toolbarAlpha = 1.0f;
     model.hoverBtn = static_cast<int>(ToolBtn::ZoomOut);
-    model.tipBtn = static_cast<int>(ToolBtn::RotCW);
+    // showTip=false 用来截干净的界面图（README 用）；默认仍然画，自检行为不变
+    model.tipBtn = showTip ? static_cast<int>(ToolBtn::RotCW) : -1;
     model.hoverMenu = 0;
 
     if (!renderer.Begin()) return 7;

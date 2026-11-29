@@ -9,11 +9,15 @@ rem Output: thumb\bin\WebpThumb.dll
 setlocal
 cd /d "%~dp0\.."
 
-set GCC=C:\Programming\mingw64\bin\g++.exe
-if not exist "%GCC%" (
-  echo BUILD FAILED: g++ not found at %GCC%
+rem MinGW-w64: %%MINGW%% first, then PATH, then the default install location.
+if not defined MINGW for %%P in (g++.exe) do if not "%%~$PATH:P"=="" set "MINGW=%%~dp$PATH:P"
+if not defined MINGW if exist "C:\Programming\mingw64\bin\g++.exe" set "MINGW=C:\Programming\mingw64\bin"
+if not defined MINGW (
+  echo BUILD FAILED: MinGW-w64 g++ not found. Set MINGW or add it to PATH.
   exit /b 1
 )
+if "%MINGW:~-1%"=="\" set "MINGW=%MINGW:~0,-1%"
+set GCC=%MINGW%\g++.exe
 
 if not exist third_party\libwebp\libwebpdec.a (
   echo libwebpdec.a missing, building it first...

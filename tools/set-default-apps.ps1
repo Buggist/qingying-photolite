@@ -55,7 +55,14 @@ function Head($text) { Write-Host ""; Write-Host "=== $text" -ForegroundColor Cy
 
 function Resolve-Exe {
     if ($ExePath) { return (Resolve-Path $ExePath).Path }
+    # 优先用 -ExePath 指定的；否则用本仓库的 bin\PhotoLite.exe；最后才找「安装位置」那个默认路径
+if ($ExePath -and (Test-Path $ExePath)) {
+    $installed = (Resolve-Path $ExePath).Path
+} elseif (Test-Path (Join-Path $PSScriptRoot '..\bin\PhotoLite.exe')) {
+    $installed = (Resolve-Path (Join-Path $PSScriptRoot '..\bin\PhotoLite.exe')).Path
+} else {
     $installed = 'F:\#Standalone Software\轻影\PhotoLite.exe'
+}
     if (Test-Path $installed) { return $installed }
     $local = Join-Path $repo 'bin\PhotoLite.exe'
     if (Test-Path $local) { return $local }

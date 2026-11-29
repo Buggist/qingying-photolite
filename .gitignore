@@ -1,0 +1,27 @@
+# 构建产物与临时文件（fossil 那边由 ignore-glob 管，这里是给 git 镜像用的）
+/build/
+/bin/
+/tests/out/
+/tests/images/
+/thumb/bin/
+
+# 编译/链接中间物
+*.o
+*.exe
+*.dll
+*.a
+*.lib
+*.res
+*.png.txt
+probe.exe
+
+# 抓包/日志之类的临时输出
+*.log
+photolite-*.log
+
+# 编辑器 / 系统垃圾
+.vs/
+.vscode/
+.idea/
+Thumbs.db
+desktop.ini

@@ -2599,7 +2599,7 @@ int WINAPI WinMain(HINSTANCE inst, HINSTANCE, LPSTR, int) {
         return rc;
     }
 
-    // 界面离屏渲染：--uitest <图片|空> <输出.png> [宽] [高] [0窗口态|1全屏态] [DPI 缩放]
+    // 界面离屏渲染：--uitest <图片|空> <输出.png> [宽] [高] [0窗口态|1全屏态|3幻灯片] [DPI 缩放] [notip]
     if (argc >= 4 && _wcsicmp(argv[1], L"--uitest") == 0) {
         int cw = 1100;
         int ch = 760;
@@ -2611,7 +2611,9 @@ int WINAPI WinMain(HINSTANCE inst, HINSTANCE, LPSTR, int) {
         }
         if (argc >= 7) mode = _wtoi(argv[6]);
         if (argc >= 8) uiScale = static_cast<float>(_wtof(argv[7]));
-        const int rc = RunUiTest(argv[2], argv[3], cw, ch, mode, uiScale);
+        // 第 9 个参数 notip：不画悬停提示，只为了截出干净的界面图（自检默认仍然会画）
+        const bool showTip = !(argc >= 9 && _wcsicmp(argv[8], L"notip") == 0);
+        const int rc = RunUiTest(argv[2], argv[3], cw, ch, mode, uiScale, showTip);
         LocalFree(argv);
         g.wic.Reset();
         CoUninitialize();
