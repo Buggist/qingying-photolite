@@ -37,7 +37,16 @@ for %%D in (dec dsp utils demux) do (
 )
 
 if exist third_party\libwebp\libwebpdec.a del /q third_party\libwebp\libwebpdec.a
-"%AR%" rcs third_party\libwebp\libwebpdec.a "%OBJ%\*.o"
+rem Pass the object files explicitly: mingw-w64 ar does NOT glob wildcards itself
+rem (it borrows the CRT, which is built with _dowildcard = 0), so "*.o" would be
+rem taken literally and archiving would fail on some toolchains (e.g. MSYS2 in CI).
+set "OBJLIST="
+for %%F in ("%OBJ%\*.o") do call set "OBJLIST=%%OBJLIST%% %%F"
+if not defined OBJLIST (
+  echo ARCHIVE FAILED: no object files
+  exit /b 1
+)
+"%AR%" rcs third_party\libwebp\libwebpdec.a %OBJLIST%
 if errorlevel 1 (
   echo ARCHIVE FAILED
   exit /b 1
