@@ -1,0 +1,76 @@
+name: build
+
+on:
+  push:
+    branches: [ master ]
+    tags: [ 'v*' ]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up MSYS2 / MinGW-w64
+        id: msys2
+        uses: msys2/setup-msys2@v2
+        with:
+          msystem: MINGW64
+          update: false
+          install: mingw-w64-x86_64-gcc
+
+      - name: Build PhotoLite
+        shell: cmd
+        run: |
+          set "PATH=${{ steps.msys2.outputs.msys2-location }}\mingw64\bin;%PATH%"
+          gcc --version
+          build.bat
+
+      - name: Build the WebP thumbnail provider (optional component)
+        shell: cmd
+        run: |
+          set "PATH=${{ steps.msys2.outputs.msys2-location }}\mingw64\bin;%PATH%"
+          thumb\build.bat
+
+      - name: Report size and hash
+        shell: pwsh
+        run: |
+          $exe = Get-Item bin/PhotoLite.exe
+          "PhotoLite.exe: $($exe.Length) bytes"
+          "SHA256: $((Get-FileHash bin/PhotoLite.exe -Algorithm SHA256).Hash)"
+          $ver = $exe.VersionInfo
+          "Version: $($ver.FileVersion) / $($ver.LegalCopyright)"
+
+      - name: Upload artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: PhotoLite-${{ github.sha }}
+          path: |
+            bin/PhotoLite.exe
+            thumb/bin/WebpThumb.dll
+          if-no-files-found: error
+
+      - name: Attach binaries to the release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            bin/PhotoLite.exe
+            thumb/bin/WebpThumb.dll
+          body: |
+            PhotoLite / 轻影 — single-file image viewer for Windows (x64).
+
+            - `PhotoLite.exe` — the viewer itself. Portable, no runtime dependencies.
+              **Not code-signed**: SmartScreen will warn on first run. Build from source
+              if that matters to you.
+            - `WebpThumb.dll` — optional, **separate** Explorer thumbnail provider for WebP.
+              It is not part of PhotoLite.exe. To install it, run
+              `thumb\install-thumbnail.ps1 -Action Install` from the source tree
+              (it needs administrator rights because the shell only honors machine-wide
+              registration for this extension point).
+          fail_on_unmatched_files: true

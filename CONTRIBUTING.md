@@ -65,7 +65,7 @@ echo Signed-off-by: 你的名字 ^<your@email^> >> 说明.txt
 fossil commit -M 说明.txt
 ```
 
-（注意 `<` 在 cmd 里要转义成 `^<`，或者直接用文本编辑器写这个文件。）`n例如：`Signed-off-by: 刘子赫 ^<poropie@foxmail.com^>`
+（注意 `<` 在 cmd 里要转义成 `^<`，或者直接用文本编辑器写这个文件。）`n例如：`Signed-off-by: Zihe Liu ^<poropie@foxmail.com^>`
 
 ## 报 bug 的话，附上这些
 

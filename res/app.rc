@@ -22,11 +22,11 @@ BEGIN
             VALUE "FileDescription", "轻影 PhotoLite 图片查看器"
             VALUE "FileVersion", "0.5.0.0"
             VALUE "InternalName", "PhotoLite"
-            VALUE "LegalCopyright", "Copyright (c) 2026 刘子赫 (Zihe Liu). MIT License."
+            VALUE "LegalCopyright", "Copyright (c) 2026 Zihe Liu. MIT License."
             VALUE "OriginalFilename", "PhotoLite.exe"
             VALUE "ProductName", "轻影 PhotoLite"
             VALUE "ProductVersion", "0.5.0.0"
-            VALUE "Comments", "轻影 PhotoLite - MIT 许可的开源看图软件。作者：刘子赫 (Zihe Liu / buggist) poropie@foxmail.com。项目名与图标不随代码许可授予，见 TRADEMARK.md。"
+            VALUE "Comments", "轻影 PhotoLite - MIT 许可的开源看图软件。作者：Zihe Liu (buggist) poropie@foxmail.com。项目名与图标不随代码许可授予，见 TRADEMARK.md。"
         END
     END
     BLOCK "VarFileInfo"

@@ -3,7 +3,7 @@
 A lightweight, open-source image viewer for Windows, written in C++ with Win32 + Direct2D —
 a drop-in replacement for the old Windows Photo Viewer that you can actually extend.
 
-**[中文说明](README.zh-CN.md)** · [Development notes (Chinese, 80 KB)](HANDOFF.md) · MIT licensed · by 刘子赫 (Zihe Liu, [@buggist](https://github.com/buggist))
+**[中文说明](README.zh-CN.md)** · [Development notes (Chinese, 80 KB)](HANDOFF.md) · MIT licensed · by Zihe Liu ([@buggist](https://github.com/buggist))
 
 ![PhotoLite window](docs/screenshot-window.png)
 
