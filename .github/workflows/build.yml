@@ -65,14 +65,18 @@ jobs:
             thumb/bin/WebpThumb.dll
             thumb/install-thumbnail.ps1
           body: |
-            PhotoLite / 轻影 — single-file image viewer for Windows (x64).
+            PhotoLite / 轻影 - single-file image viewer for Windows (x64).
 
-            - `PhotoLite.exe` — the viewer itself. Portable, no runtime dependencies.
-              **Not code-signed**: SmartScreen will warn on first run. Build from source
-              if that matters to you.
-            - `WebpThumb.dll` + `install-thumbnail.ps1` — optional, **separate** Explorer thumbnail provider for WebP.
-              It is not part of PhotoLite.exe. To install it, run
-              `thumb\install-thumbnail.ps1 -Action Install` from the source tree
-              (it needs administrator rights because the shell only honors machine-wide
-              registration for this extension point).
-          fail_on_unmatched_files: true
+            **Assets**
+
+            - `PhotoLite.exe` - the viewer itself. Portable, no runtime dependencies.
+              Not code-signed: SmartScreen will warn on first run. Build from source if that matters.
+            - `WebpThumb.dll` + `install-thumbnail.ps1` - optional, separate Explorer thumbnail provider
+              for WebP. It is not part of PhotoLite.exe. Install (needs administrator rights, the shell
+              only honors machine-wide registration for this extension point):
+
+                  powershell -NoProfile -ExecutionPolicy Bypass -File install-thumbnail.ps1 -Action Install
+
+              Undo with `-Action Uninstall`; refresh already-cached icons with `-Action ClearCache`.
+              If PowerShell refuses to run a freshly downloaded script, unblock it first:
+              `Unblock-File .\install-thumbnail.ps1`
