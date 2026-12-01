@@ -53,6 +53,7 @@ jobs:
           path: |
             bin/PhotoLite.exe
             thumb/bin/WebpThumb.dll
+            thumb/install-thumbnail.ps1
           if-no-files-found: error
 
       - name: Attach binaries to the release
@@ -62,13 +63,14 @@ jobs:
           files: |
             bin/PhotoLite.exe
             thumb/bin/WebpThumb.dll
+            thumb/install-thumbnail.ps1
           body: |
             PhotoLite / 轻影 — single-file image viewer for Windows (x64).
 
             - `PhotoLite.exe` — the viewer itself. Portable, no runtime dependencies.
               **Not code-signed**: SmartScreen will warn on first run. Build from source
               if that matters to you.
-            - `WebpThumb.dll` — optional, **separate** Explorer thumbnail provider for WebP.
+            - `WebpThumb.dll` + `install-thumbnail.ps1` — optional, **separate** Explorer thumbnail provider for WebP.
               It is not part of PhotoLite.exe. To install it, run
               `thumb\install-thumbnail.ps1 -Action Install` from the source tree
               (it needs administrator rights because the shell only honors machine-wide
