@@ -86,6 +86,7 @@ fossil tag add v0.5.0 trunk --propagate
 fossil -R photo-lite\photo-lite.fossil git export ..\photo-lite-git --force --autopush
 cd ..\photo-lite-git
 git status --short          # 应该干净：bin/ build/ tests/out/ thumb/bin/ 都被 .gitignore 挡住
+# 若显示出 M：那是 fast-import 只挪了 ref、没更新索引，不是真改动 → git reset --hard HEAD
 git log --oneline -3
 # 本机直连 github.com 会超时（DNS 解析到的 IP 不可达），必须走本地代理；
 # 端口以「Internet 选项 → 局域网设置」里的 ProxyServer 为准（2026-12 实测 127.0.0.1:7892）
