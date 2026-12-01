@@ -87,7 +87,9 @@ fossil -R photo-lite\photo-lite.fossil git export ..\photo-lite-git --force --au
 cd ..\photo-lite-git
 git status --short          # 应该干净：bin/ build/ tests/out/ thumb/bin/ 都被 .gitignore 挡住
 git log --oneline -3
-git push
+# 本机直连 github.com 会超时（DNS 解析到的 IP 不可达），必须走本地代理；
+# 端口以「Internet 选项 → 局域网设置」里的 ProxyServer 为准（2026-12 实测 127.0.0.1:7892）
+git -c http.proxy=http://127.0.0.1:7892 push origin master
 ```
 
 - [ ] `git status` 干净，没有 exe / dll / a / out 之类的产物混进去
@@ -96,7 +98,8 @@ git push
 ## 9. GitHub Release
 
 - [ ] 上传 `PhotoLite.exe`（单文件），附 SHA256
-- [ ] 缩略图插件作为**另一个**附件：`WebpThumb.dll` + 说明（它要写 HKLM，需要管理员）
+- [ ] 缩略图插件作为**另一个**附件：`WebpThumb.dll` + `install-thumbnail.ps1`
+      （少了脚本用户装不上，它要写 HKLM，需要管理员）
 - [ ] Release 说明里写清：
   - 未签名 → SmartScreen 会提示；介意就从源码构建
   - 支持范围（x64 / Win10 1809+ / 中文界面）
