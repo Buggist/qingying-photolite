@@ -9,6 +9,7 @@
 #include "webp.h"
 
 #include "animation.h"
+#include "image.h"
 
 #include <webp/decode.h>
 #include <webp/demux.h>
@@ -30,32 +31,6 @@ std::wstring LowerExt(const std::wstring& path) {
     std::wstring ext = path.substr(dot);
     for (wchar_t& c : ext) c = static_cast<wchar_t>(towlower(c));
     return ext;
-}
-
-bool ReadFileBytes(const std::wstring& path, std::vector<BYTE>& out) {
-    HANDLE h = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr,
-                           OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
-    if (h == INVALID_HANDLE_VALUE) return false;
-
-    LARGE_INTEGER size{};
-    if (!GetFileSizeEx(h, &size) || size.QuadPart <= 0 ||
-        size.QuadPart > 512ll * 1024ll * 1024ll) {
-        CloseHandle(h);
-        return false;
-    }
-    out.resize(static_cast<size_t>(size.QuadPart));
-    size_t done = 0;
-    while (done < out.size()) {
-        DWORD got = 0;
-        const DWORD want = static_cast<DWORD>(std::min<size_t>(out.size() - done, 1u << 20));
-        if (!ReadFile(h, out.data() + done, want, &got, nullptr) || got == 0) {
-            CloseHandle(h);
-            return false;
-        }
-        done += got;
-    }
-    CloseHandle(h);
-    return true;
 }
 
 // libwebp 默认给"非预乘"的 BGRA；渲染层要预乘（PBGRA）。

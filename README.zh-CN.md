@@ -13,9 +13,9 @@ Windows 10/11 自带的「照片」是 UWP 应用，几百 MB、启动慢；旧�
 `PhotoViewer.dll`，想加个功能都无从下手。轻影就是照着它的手感做的，但只有一个文件、没有运行时依赖、
 源码可以改：
 
-| | 轻影 0.5 | 照片查看器（Win7/8.1） | Windows「照片」 |
+| | 轻影 0.6 | 照片查看器（Win7/8.1） | Windows「照片」 |
 |---|---|---|---|
-| 磁盘占用 | **单文件 636 KB** | 1.73 MB + rundll32 宿主 | 几百 MB（AppX） |
+| 磁盘占用 | **单文件 638 KB** | 1.73 MB + rundll32 宿主 | 几百 MB（AppX） |
 | 运行时依赖 | 无（全静态链接） | 系统自带 | .NET / UWP 栈 |
 | 源码可得 | **有（MIT）** | 没有 | 没有 |
 | 动态 GIF / WebP | 都支持 | 只支持 GIF | 都支持 |
@@ -33,6 +33,8 @@ Windows 10/11 自带的「照片」是 UWP 应用，几百 MB、启动慢；旧�
 - **拖拽打开**：图片或文件夹直接拖进窗口（原版没有这个功能）。
 - **动态 GIF 与动态 WebP**：逐帧延时、子矩形、disposal、blend 全部按规范合成。
 - **保存 / 另存为 / 粘贴**：能不重编码就不重编码；旋转后保存会把朝向写进像素。
+- **外部编辑同步**：显示图片期间不占着文件——在画图等编辑器里改完直接保存，轻影会自动重新读入并刷新画面
+  （原地覆盖、临时文件替换都认，动画图也会换）。和原版照片查看器一样，不用手动重新打开。
 - **高 DPI**：布局、字号、对话框几何在 96/120/144/192 下逐项验证，真机 125%/150%（含运行中切换）实测通过。
 - **抗锯齿四档**（自动 / 平滑 / 关闭 / 原版）、右键菜单、「打开方式」、自绘手型光标。
 
@@ -94,6 +96,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File tools\test-gif.ps1         #
 powershell -NoProfile -ExecutionPolicy Bypass -File tools\test-webp.ps1        # 23 项
 powershell -NoProfile -ExecutionPolicy Bypass -File tools\test-slideshow.ps1   # 10 项
 powershell -NoProfile -ExecutionPolicy Bypass -File tools\test-save.ps1        #  6 项
+powershell -NoProfile -ExecutionPolicy Bypass -File tools\test-reload.ps1      #  5 项
 ```
 
 内置的无头入口：`--selftest`（离屏渲染成 PNG）、`--bench`（隐藏窗口首帧耗时）、

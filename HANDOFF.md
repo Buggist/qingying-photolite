@@ -9,7 +9,7 @@
 
 ## 现状（0.1 内核）
 
-`bin\PhotoLite.exe` 约 636 KB，已能看图/缩放/平移/旋转/翻页/全屏/幻灯片/删除/重命名/拖放，以及旋转后保存/另存为、粘贴剪贴板图片、动态 GIF 与动态 WebP 播放。
+`bin\PhotoLite.exe` 约 638 KB，已能看图/缩放/平移/旋转/翻页/全屏/幻灯片/删除/重命名/拖放，以及旋转后保存/另存为、粘贴剪贴板图片、动态 GIF 与动态 WebP 播放、外部编辑自动同步（画图保存后自动刷新）。
 缩放已做到"画完即最终画面"（预建 mip 金字塔，见下文），不再有先糊后清的过渡；
 缩放下限＝适应窗口比例（小图是 100%），手感与原版照片查看器一致。
 真实窗口交互已实测（见下节“已实测通过的项”），拖放、缩放、全屏、翻页、删除、重命名全部通过。
@@ -112,8 +112,11 @@ A 环境（Low）必挂、B 环境（Medium）0.7 秒弹出；我一直在错误
 1. **提权进程用 `SHFileOperation` 移回收站必失败**，弹“你需要 <机器>\Administrator 提供的权限才能对此文件进行更改”。
    换成 `IFileOperation`（`CLSCTX_INPROC_SERVER` + `FOFX_RECYCLEONDELETE`）**同样失败**——
    提权进程就是没有回收站（Windows 的安全设计）。现在的策略：回收站失败 → 明确询问是否永久删除（默认“否”）。
-2. **WIC 解码器持有文件句柄**：删除/重命名当前显示的图片必须先 `g.full.Reset(); renderer.SetSource(nullptr,…)`。
-   这一点用 `--test-delete` 实测通过（列表 3→2、自动切下一张）。
+2. **WIC 解码器曾经持有文件句柄**（2026-12-19 起已改掉）：以前用 `CreateDecoderFromFilename`，
+   轻影显示图片期间文件被锁住，画图里改完没法保存。现在 `LoadImage` / `GifAnimation::Open` 都是
+   「整个文件读进内存流 → 立刻关掉文件句柄 → 对内存流解码」（流自己持有内存，见 `image.cpp` 的
+   `CreateMemoryStreamFromFile`），显示期间不占文件。`ReleaseFileHandles()` 仍保留：
+   保存/删除前释放解码器、动画、金字塔和渲染层位图（也防旧画面继续被读）。
 3. **`build.bat` 必须 CRLF 换行**。write 工具默认写 LF，cmd 会把批处理解析成碎片（表现为 `'dres.exe' 不是内部命令`）。
 4. **带中文的 `.ps1` 必须带 BOM**（UTF-8 with BOM）。PowerShell 5.1 会按 ANSI 读无 BOM 文件导致解析错误。
    本机没有 `pwsh`，调用要写 `%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe`。
@@ -1129,6 +1132,46 @@ python tools\cursor_png2mask.py 手绘图.png --name kArtOpen32 # 手绘 PNG/CUR
   旧的 `Overlay` 叠加层与 `DrawOverlay`、未使用的 `ClientW/ClientH`、`kOverlayIdleMs`。
 - 教训：一次失败的字符串拼接让 `main.cpp` 整体重复（WndProc 出现两次）。**改大文件用编辑工具或
   fossil revert 兜底，不要用长串 Replace 拼接。**
+
+## 外部编辑同步（2026-12-19，复刻照片查看器的"画图保存后自动刷新"）
+
+用户反馈：在轻影里打开一张图，跳到画图编辑后**没法保存**（轻影拿着文件），而照片查看器里
+编辑保存后画面会自动更新。两条都要做到，分两步：
+
+### 1. 显示期间不占文件
+
+- `image.cpp`：`CreateMemoryStreamFromFile` 用 `CreateFileW(..., GENERIC_READ,
+  FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, ...)` 把整个文件读进 `HGLOBAL`，
+  读完**立刻 `CloseHandle`**；`CreateStreamOnHGlobal(mem, TRUE, &stream)` 让流接管内存，
+  `CreateDecoderFromStream` 对内存流解码。静态图（`LoadImage`）和 GIF（`GifAnimation::Open`）都走它；
+  WebP 静态/动画本来就是先读字节（`ReadFileBytes`，同一个共享标志），libwebp 吃字节数组。
+- 好处不止"能保存"：删除/改名时不再被自己的解码器挡；读文件只有加载那一瞬间的短句柄。
+- 坑 / 注意：
+  - `IWICStream::InitializeFromMemory` 不拷贝内存，缓冲区必须活到解码结束——所以没用它，
+    改用 `CreateStreamOnHGlobal`（流自己归还内存，解码器只见 IStream）。
+  - `ReadFileBytes` / `CreateMemoryStreamFromFile` 上限 512 MB（超了友好报错），和 WebP 老上限一致。
+  - 后台金字塔线程（`mip.cpp`）仍按路径独立读文件（`LoadImage` 现在也走内存流），
+    但读的是短暂句柄且共享读写删，不会长时间占用。
+
+### 2. 外部改动自动重载（`main.cpp`）
+
+- `App` 里记 `watchPath / watchWrite / watchSize / watchValid / watchPollAt / watchPending* / watchRetries`。
+  每次 `LoadCurrent` **成功**后，把"读之前的" `(LastWriteTime, size)` 记为基线（`WatchSetBaseline`）；
+  `ClearImage` / 粘贴（无文件）时 `WatchClear`。
+- 现有 `kTimerTick`（70ms）里每 `kWatchPollMs = 200ms` 调一次 `PollExternalChange`：
+  `GetFileAttributesExW` 取当前 `(LastWriteTime, size)`；和基线不同就进入 pending，
+  **下一拍看到同一个新时间戳**（稳定了，防读到写了一半）才调 `LoadCurrent(g.index, true, true, true)`
+  （keepView、失败不弹窗也不提示），成功则如果是适应窗口模式就 `LayoutFit`、否则保持缩放并钳制；
+  失败继续每拍重试，约 5 秒（25 次）仍不行就放弃并记一次提示，等下一次时间戳变化再触发。
+- `LoadCurrent` 多了一个 `silent` 默认参数：`quiet && !silent` 才在底部显示"打不开 xxx"。
+- 原地覆盖（画图 Save 走这个）和"写临时文件再改名替换"都会改变 `(LastWriteTime, size)`，两种都认；
+  GIF / WebP 动画、静态图一视同仁（重载会把旧动画停掉、按新文件重新识别）。
+- 轮询只是每 200ms 一次 `GetFileAttributesExW`（无文件句柄、无额外线程）；没有用
+  `FindFirstChangeNotification` 线程，简单可靠、跨编辑器和替换方式都成立。
+- 测试：`tools\test-reload.ps1` 5 项——①显示中另一个进程能"写打开"文件（Paint 式）；
+  ②原地覆盖 320x160 → 640x320 后日志 `external: reloaded ...`；③临时文件替换 640x320 → 480x240；
+  ④动画 GIF 显示中可写打开；⑤动画 WebP 显示中可写打开。
+  复现方式：`--verbose` 打开图片 → 外部改写文件 → 读 `bin\photolite-test.log` 的 `external:` 行。
 
 ## 附：WebP 缩略图插件（2026-11-28，独立组件，不在轻影内）
 

@@ -94,6 +94,18 @@ struct App {
     std::vector<std::wstring> files;
     int index = -1;
 
+    // 外部修改同步（在画图等程序里保存后自动刷新）：
+    // 记录当前文件加载时的 (修改时间, 大小)，定时比对，变了就重读
+    std::wstring watchPath;
+    ULONGLONG watchWrite = 0;        // FILETIME（100ns）
+    ULONGLONG watchSize = 0;
+    bool watchValid = false;
+    ULONGLONG watchPollAt = 0;       // 下一次检查的绝对时刻
+    bool watchPending = false;       // 已经看到变化、等文件稳定
+    ULONGLONG watchPendingWrite = 0;
+    ULONGLONG watchPendingSize = 0;
+    int watchRetries = 0;            // 变了但一时读不出来时的连续重试次数
+
     bool fullscreen = false;
     RECT savedRect{};
     LONG_PTR savedStyle = 0;
@@ -516,9 +528,53 @@ void SetFullSourceToRenderer() {
     g.renderer.SetBaseSource(g.full.Get());
 }
 
+// ---------- 外部修改同步（画图等程序保存 → 自动刷新） ----------
+
+const UINT kWatchPollMs = 200;
+
+struct FileStamp {
+    ULONGLONG writeTime = 0;   // FILETIME（100ns）
+    ULONGLONG size = 0;
+    bool valid = false;
+};
+
+FileStamp ReadFileStamp(const std::wstring& path) {
+    FileStamp st;
+    WIN32_FILE_ATTRIBUTE_DATA fad{};
+    if (!GetFileAttributesExW(path.c_str(), GetFileExInfoStandard, &fad)) return st;
+    st.valid = true;
+    st.writeTime = (static_cast<ULONGLONG>(fad.ftLastWriteTime.dwHighDateTime) << 32) |
+                   fad.ftLastWriteTime.dwLowDateTime;
+    st.size = (static_cast<ULONGLONG>(fad.nFileSizeHigh) << 32) | fad.nFileSizeLow;
+    return st;
+}
+
+void WatchClear() {
+    g.watchPath.clear();
+    g.watchWrite = 0;
+    g.watchSize = 0;
+    g.watchValid = false;
+    g.watchPending = false;
+    g.watchPendingWrite = 0;
+    g.watchPendingSize = 0;
+    g.watchRetries = 0;
+}
+
+void WatchSetBaseline(const std::wstring& path, const FileStamp& st) {
+    g.watchPath = path;
+    g.watchWrite = st.writeTime;
+    g.watchSize = st.size;
+    g.watchValid = st.valid;
+    g.watchPending = false;
+    g.watchPendingWrite = 0;
+    g.watchPendingSize = 0;
+    g.watchRetries = 0;
+}
+
 void ClearImage() {
     g.index = -1;
     g.files.clear();
+    WatchClear();
     StopAnimation();
     g.anim.Close();
     g.animCanvas.Reset();
@@ -532,8 +588,11 @@ void ClearImage() {
     Repaint();
 }
 
-bool LoadCurrent(int idx, bool keepView, bool quiet) {
+bool LoadCurrent(int idx, bool keepView, bool quiet, bool silent = false) {
     if (idx < 0 || idx >= static_cast<int>(g.files.size())) return false;
+
+    // 读之前先记下文件的时间戳/大小：读完若文件又被改了，下一拍检查会发现并再刷一次
+    const FileStamp stampBefore = ReadFileStamp(g.files[idx]);
 
     // 先把新图完整读出来，成了再换掉屏幕上的内容 —— 中途失败不能把正在看的图弄没
     ImageDoc doc;
@@ -552,8 +611,9 @@ bool LoadCurrent(int idx, bool keepView, bool quiet) {
         doc.height = opening.Height();
     } else if (!LoadImage(g.wic.Get(), g.files[idx], doc, pixels, err)) {
         if (quiet) {
-            // 翻页遇到打不开的文件：底部提示一句就过去，别用模态框打断浏览
-            ShowHint(L"打不开 " + FileNameOf(g.files[idx]));
+            // 翻页遇到打不开的文件：底部提示一句就过去，别用模态框打断浏览。
+            // 外部改动的自动重载（silent）连提示都不要：文件可能正写到一半，下一拍会再试。
+            if (!silent) ShowHint(L"打不开 " + FileNameOf(g.files[idx]));
         } else {
             const std::wstring msg = L"无法打开这张图片：\n" + g.files[idx] + L"\n\n" + err;
             MessageBoxW(g.hwnd, msg.c_str(), PL_APP_NAME, MB_ICONWARNING | MB_OK);
@@ -594,7 +654,58 @@ bool LoadCurrent(int idx, bool keepView, bool quiet) {
     StartAnimation();
     UpdateTitle();
     Repaint();
+    WatchSetBaseline(g.files[idx], stampBefore);
     return true;
+}
+
+// 定时检查当前文件有没有被别的程序（画图等）改过；变了就在写入稳定后重读。
+// 只改显示，不改文件；读失败（正写到一半 / 暂时被占用）不弹提示，下一拍再试。
+// 连续约 5 秒仍读不出来就放弃这一轮，等下一次时间戳变化再触发。
+void PollExternalChange() {
+    if (g.doc.path.empty()) return;
+    if (g.watchPath != g.doc.path) {
+        // 兜底：正常加载成功时都会记基线，这里只把现状记下来，不强行重载
+        WatchSetBaseline(g.doc.path, ReadFileStamp(g.doc.path));
+        return;
+    }
+    const FileStamp now = ReadFileStamp(g.doc.path);
+    if (!now.valid) return;   // 文件暂时不在（正在被替换 / 删除）：保留当前画面
+    const bool changed = !g.watchValid || now.writeTime != g.watchWrite || now.size != g.watchSize;
+    if (!changed) {
+        g.watchPending = false;
+        g.watchRetries = 0;
+        return;
+    }
+
+    // 第一次看到新时间戳：先等一拍，确认写入已经稳定（别读到半个文件）
+    if (!g.watchPending || now.writeTime != g.watchPendingWrite || now.size != g.watchPendingSize) {
+        g.watchPending = true;
+        g.watchPendingWrite = now.writeTime;
+        g.watchPendingSize = now.size;
+        g.watchRetries = 0;
+        return;
+    }
+
+    const UINT oldW = g.doc.width;
+    const UINT oldH = g.doc.height;
+    const bool wasFit = g.view.fitMode;
+    const std::wstring path = g.doc.path;
+    if (LoadCurrent(g.index, true, true, true)) {
+        if (wasFit) LayoutFit();
+        if (gVerbose) {
+            LogTest(L"external: reloaded " + g.doc.path + L"  " + std::to_wstring(oldW) + L"x" +
+                    std::to_wstring(oldH) + L" -> " + std::to_wstring(g.doc.width) + L"x" +
+                    std::to_wstring(g.doc.height));
+        }
+        return;
+    }
+
+    ++g.watchRetries;
+    if (g.watchRetries >= 25) {   // 约 5 秒还读不出来：不再反复试，等下一次变化
+        WatchSetBaseline(path, now);
+        if (gVerbose) LogTest(L"external: gave up " + path);
+        ShowHint(L"文件已被修改，但读不出新内容");
+    }
 }
 
 bool StepImage(int delta, bool wrap) {
@@ -1544,6 +1655,7 @@ void PasteFromClipboard() {
     StopAnimation();
     g.anim.Close();
     g.animCanvas.Reset();
+    WatchClear();
     g.files.clear();
     g.index = -1;
     g.doc = doc;
@@ -2165,6 +2277,12 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 if (g.slideshow && now - g.slideStart >= kSlideMs) {
                     g.slideStart = now;
                     StepImage(1, true);
+                }
+
+                // 画图等程序保存后自动刷新：每 200ms 看一眼当前文件的时间戳/大小
+                if (now >= g.watchPollAt) {
+                    g.watchPollAt = now + kWatchPollMs;
+                    PollExternalChange();
                 }
 
 

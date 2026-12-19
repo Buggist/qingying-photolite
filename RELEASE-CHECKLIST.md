@@ -33,6 +33,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File tools\test-gif.ps1         #
 powershell -NoProfile -ExecutionPolicy Bypass -File tools\test-webp.ps1        # 23
 powershell -NoProfile -ExecutionPolicy Bypass -File tools\test-slideshow.ps1   # 10
 powershell -NoProfile -ExecutionPolicy Bypass -File tools\test-save.ps1        #  6
+powershell -NoProfile -ExecutionPolicy Bypass -File tools\test-reload.ps1      #  5
 powershell -NoProfile -ExecutionPolicy Bypass -File thumb\test-thumb.ps1       # 11（管理员）
 ```
 
@@ -73,7 +74,7 @@ bin\PhotoLite.exe --uitest tests\out\demo-photo.jpg docs\screenshot-slideshow.pn
 
 ```bat
 fossil commit -M 发布说明.txt
-fossil tag add v0.5.0 trunk --propagate
+fossil tag add v0.6.0 trunk --propagate
 ```
 
 - [ ] 提交信息里写清这一版新增了什么（别写 "update"）

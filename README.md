@@ -13,9 +13,9 @@ Windows 10/11 ship with the "Photos" app, and the old Windows Photo Viewer is cl
 PhotoLite aims at the same feel — instant open, instant zoom, no bloat — while staying small,
 dependency-free and hackable:
 
-| | PhotoLite 0.5 | PhotoViewer.dll (Win7/8.1) | Windows Photos |
+| | PhotoLite 0.6 | PhotoViewer.dll (Win7/8.1) | Windows Photos |
 |---|---|---|---|
-| Size on disk | **1 file, 636 KB** | 1.73 MB + rundll32 host | hundreds of MB (AppX) |
+| Size on disk | **1 file, 638 KB** | 1.73 MB + rundll32 host | hundreds of MB (AppX) |
 | Runtime dependencies | none (statically linked) | system | .NET / UWP stack |
 | Source available | **yes (MIT)** | no | no |
 | Animated GIF / WebP | yes | GIF only | yes |
@@ -39,6 +39,9 @@ dependency-free and hackable:
   sub-rectangle / disposal / blending composition.
 - **Save / Save as / Paste**: re-encodes only when it has to; EXIF orientation is written into the
   pixels when saving a rotated image. Copying gives you the image as displayed.
+- **External edit sync**: while an image is on screen PhotoLite holds no handle to it, so Paint (or
+  any editor) can save over it; the viewer notices the change and reloads the picture automatically —
+  both for in-place writes and temp-file-then-rename replacements, animated images included.
 - **High DPI**: layout, fonts and dialogs verified at 96/120/144/192 DPI and on real 125 %/150 %
   displays, including switching DPI at runtime.
 - **Anti-aliasing** modes (auto / smooth / off), Chinese UI matching the old viewer's wording.
@@ -83,6 +86,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File tools\test-gif.ps1         #
 powershell -NoProfile -ExecutionPolicy Bypass -File tools\test-webp.ps1        # 23 checks
 powershell -NoProfile -ExecutionPolicy Bypass -File tools\test-slideshow.ps1   # 10 checks
 powershell -NoProfile -ExecutionPolicy Bypass -File tools\test-save.ps1        #  6 checks
+powershell -NoProfile -ExecutionPolicy Bypass -File tools\test-reload.ps1      #  5 checks
 ```
 
 `--selftest`, `--bench`, `--uitest` and `--test-gif` are the built-in headless entry points;

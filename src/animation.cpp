@@ -1,5 +1,7 @@
 #include "animation.h"
 
+#include "image.h"
+
 #include <cstring>
 
 namespace {
@@ -119,9 +121,14 @@ private:
 bool GifAnimation::Open(const std::wstring& path) {
     if (!wic_ || path.empty()) return false;
 
+    // 和静态图一样：整文件读进内存流后立刻关闭文件句柄，动画播放期间也不占着文件
+    ComPtr<IStream> stream;
+    std::wstring streamErr;
+    if (!CreateMemoryStreamFromFile(path, stream.Put(), streamErr)) return false;
+
     ComPtr<IWICBitmapDecoder> decoder;
-    if (FAILED(wic_->CreateDecoderFromFilename(path.c_str(), nullptr, GENERIC_READ,
-                                               WICDecodeMetadataCacheOnDemand, decoder.Put())) ||
+    if (FAILED(wic_->CreateDecoderFromStream(stream.Get(), nullptr, WICDecodeMetadataCacheOnDemand,
+                                             decoder.Put())) ||
         !decoder) {
         return false;
     }

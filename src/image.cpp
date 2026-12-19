@@ -26,7 +26,107 @@ bool EndsWithDirSep(const std::wstring& s) {
     return !s.empty() && (s.back() == L'\\' || s.back() == L'/');
 }
 
+// 与 webp 那边同一个上限：坏文件 / 超大文件不该把内存吃干
+const unsigned long long kMaxInMemoryFile = 512ull * 1024ull * 1024ull;
+
+// 打开读句柄时共享读写删：别的程序（画图、其他编辑器）可以同时改写、替换这个文件。
+// 关键点不在共享标志，而在“读完就把句柄关掉”——后面所有解码都对着内存流做。
+HANDLE OpenSharedRead(const std::wstring& path) {
+    return CreateFileW(path.c_str(), GENERIC_READ,
+                       FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
+                       OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL | FILE_FLAG_SEQUENTIAL_SCAN, nullptr);
+}
+
 }  // namespace
+
+bool ReadFileBytes(const std::wstring& path, std::vector<BYTE>& out) {
+    out.clear();
+    HANDLE h = OpenSharedRead(path);
+    if (h == INVALID_HANDLE_VALUE) return false;
+
+    LARGE_INTEGER size{};
+    if (!GetFileSizeEx(h, &size) || size.QuadPart <= 0 ||
+        static_cast<unsigned long long>(size.QuadPart) > kMaxInMemoryFile) {
+        CloseHandle(h);
+        return false;
+    }
+    out.resize(static_cast<size_t>(size.QuadPart));
+    size_t done = 0;
+    while (done < out.size()) {
+        DWORD got = 0;
+        const DWORD want = static_cast<DWORD>(std::min<size_t>(out.size() - done, 1u << 20));
+        if (!ReadFile(h, out.data() + done, want, &got, nullptr) || got == 0) {
+            out.clear();
+            CloseHandle(h);
+            return false;
+        }
+        done += got;
+    }
+    CloseHandle(h);
+    return true;
+}
+
+bool CreateMemoryStreamFromFile(const std::wstring& path, IStream** outStream, std::wstring& err) {
+    if (!outStream) return false;
+    *outStream = nullptr;
+
+    HANDLE h = OpenSharedRead(path);
+    if (h == INVALID_HANDLE_VALUE) {
+        err = L"读不了这个文件（可能正在被别的程序占用，或者已经被移走了）。";
+        return false;
+    }
+    LARGE_INTEGER size{};
+    if (!GetFileSizeEx(h, &size) || size.QuadPart <= 0 ||
+        static_cast<unsigned long long>(size.QuadPart) > kMaxInMemoryFile) {
+        CloseHandle(h);
+        err = L"读不了这个文件（是空文件，或者超过 512 MB）。";
+        return false;
+    }
+
+    const size_t total = static_cast<size_t>(size.QuadPart);
+    HGLOBAL mem = GlobalAlloc(GMEM_MOVEABLE, total);
+    if (!mem) {
+        CloseHandle(h);
+        err = L"内存不足，读不了这个文件。";
+        return false;
+    }
+    void* dst = GlobalLock(mem);
+    if (!dst) {
+        GlobalFree(mem);
+        CloseHandle(h);
+        err = L"内存不足，读不了这个文件。";
+        return false;
+    }
+    bool ok = true;
+    size_t done = 0;
+    while (done < total) {
+        DWORD got = 0;
+        const DWORD want = static_cast<DWORD>(std::min<size_t>(total - done, 1u << 20));
+        if (!ReadFile(h, static_cast<BYTE*>(dst) + done, want, &got, nullptr) || got == 0) {
+            ok = false;
+            break;
+        }
+        done += got;
+    }
+    GlobalUnlock(mem);
+    CloseHandle(h);
+    if (!ok) {
+        GlobalFree(mem);
+        err = L"读不了这个文件（读到一半失败了）。";
+        return false;
+    }
+
+    // 流接管这块内存（fDeleteOnRelease=TRUE）；WIC 解码器 / 动画解码器持有流引用，
+    // 直到它们自己被释放，所以文件句柄早就关掉了也不影响解码。
+    IStream* stream = nullptr;
+    if (FAILED(CreateStreamOnHGlobal(mem, TRUE, &stream)) || !stream) {
+        GlobalFree(mem);   // CreateStreamOnHGlobal 失败时不接管内存
+        err = L"创建内存流失败。";
+        return false;
+    }
+    *outStream = stream;
+    return true;
+}
 
 bool IsDirectoryPath(const std::wstring& path) {
     const DWORD attr = GetFileAttributesW(path.c_str());
@@ -106,10 +206,18 @@ bool LoadImage(IWICImagingFactory* wic, const std::wstring& path, ImageDoc& doc,
         }
     }
 
+    // 整文件读进内存再解码，解码器拿到的是内存流而不是文件句柄：
+    // 这样轻影显示图片期间不会再占着文件，画图之类的程序才能直接保存回去。
+    ComPtr<IStream> stream;
+    std::wstring streamErr;
+    if (!CreateMemoryStreamFromFile(path, stream.Put(), streamErr)) {
+        err = streamErr;
+        return false;
+    }
+
     ComPtr<IWICBitmapDecoder> decoder;
-    HRESULT hr = wic->CreateDecoderFromFilename(path.c_str(), nullptr, GENERIC_READ,
-                                                WICDecodeMetadataCacheOnDemand,
-                                                decoder.Put());
+    HRESULT hr = wic->CreateDecoderFromStream(stream.Get(), nullptr, WICDecodeMetadataCacheOnDemand,
+                                              decoder.Put());
     if (FAILED(hr) || !decoder) {
         err = L"打不开这个文件，可能格式不受支持或文件已损坏。";
         return false;
